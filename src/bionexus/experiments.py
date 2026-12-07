@@ -247,3 +247,272 @@ def run_e_offset_synthetic(
         "sp_t_results": _evaluate_offset_matrix(tpm_df, regimes, true_fc, offsets),
         "sp_p_results": _evaluate_offset_matrix(cpm_df, regimes, true_fc, offsets),
     }
+
+
+def _condition_signal_metrics(
+    mat: pd.DataFrame,
+    conditions: list[str],
+    true_fc: np.ndarray,
+) -> dict:
+    vals = mat.to_numpy(dtype=np.float64)
+    les_mask = np.array([c == "lesional" for c in conditions], dtype=bool)
+    nor_mask = np.array([c == "normal" for c in conditions], dtype=bool)
+    est_fc = np.mean(vals[:, les_mask], axis=1) - np.mean(vals[:, nor_mask], axis=1)
+    err = est_fc - true_fc
+    return {
+        "fc_mae": float(np.mean(np.abs(err))),
+        "fc_rmse": float(np.sqrt(np.mean(err ** 2))),
+        "fc_pearson": _pearson(est_fc, true_fc),
+        "fc_spearman": _spearman(est_fc, true_fc),
+    }
+
+
+def _batch_only_centering_baseline(mat: pd.DataFrame, studies: list[str]) -> pd.DataFrame:
+    """Naive per-study mean centering baseline without condition covariate preservation."""
+    vals = mat.to_numpy(dtype=np.float64, copy=True)
+    grand = np.mean(vals, axis=1, keepdims=True)
+    out = vals.copy()
+    for st in sorted(set(studies)):
+        mask = np.array([s == st for s in studies], dtype=bool)
+        study_mean = np.mean(vals[:, mask], axis=1, keepdims=True)
+        out[:, mask] = vals[:, mask] - study_mean + grand
+    return pd.DataFrame(out, index=mat.index.copy(), columns=mat.columns.copy())
+
+
+def run_e_batch_synthetic(*, seed: int = 20260501) -> dict:
+    """E-BATCH (synthetic only): test B-01 diagnostics, B-04 ComBat signal retention, and confounded refusals."""
+    from .batch import assess_b01_batch_diagnostics, create_test_batch_validation_evidence
+    from .batch_correction import run_b04_combat_experimental, validate_b03_combat_seq_contract
+    from .rules import RuleRegistry
+
+    rng = np.random.default_rng(seed)
+    n_genes = 120
+    genes = [f"SYNTH_EB_{i+1:04d}" for i in range(n_genes)]
+
+    # True condition signal: genes 0..29 up (+2.0), genes 30..59 down (-1.5), 60..119 null (0.0)
+    true_fc = np.zeros(n_genes, dtype=np.float64)
+    true_fc[:30] = 2.0
+    true_fc[30:60] = -1.5
+
+    # Helper to construct synthetic SP-T log2 matrices with known study shifts/scales + condition effect
+    def _build_fixture(s1_conds: list[str], s2_conds: list[str]) -> tuple[pd.DataFrame, list[dict]]:
+        n1, n2 = len(s1_conds), len(s2_conds)
+        n_tot = n1 + n2
+        conds = s1_conds + s2_conds
+        studies = ["S1"] * n1 + ["S2"] * n2
+        cols = [f"S1:s{i+1}" for i in range(n1)] + [f"S2:s{i+n1+1}" for i in range(n2)]
+
+        base_gene_means = rng.uniform(3.0, 9.0, size=n_genes)
+        noise = rng.normal(0.0, 0.25, size=(n_genes, n_tot))
+        # Johnson-Li-Rabinovic (2007) ComBat additive/multiplicative batch model:
+        # Y = grand_mean + condition_effect + batch_shift + batch_scale * residual_noise
+        batch_shift = rng.normal(2.2, 0.8, size=(n_genes, 1))
+        batch_scale = rng.uniform(1.2, 1.8, size=(n_genes, 1))
+        noise[:, n1:] = batch_scale * noise[:, n1:]
+
+        y = np.repeat(base_gene_means[:, None], n_tot, axis=1) + noise
+        is_lesional = np.array([c == "lesional" for c in conds], dtype=bool)
+        y[:, is_lesional] += true_fc[:, None]
+        y[:, n1:] += batch_shift
+
+        ledger = [
+            {
+                "study": studies[j],
+                "sample": cols[j].split(":")[1],
+                "column": cols[j],
+                "condition": conds[j],
+                "donor_id": f"D_{j+1:03d}",
+                "status": "included",
+            }
+            for j in range(n_tot)
+        ]
+        return pd.DataFrame(y, index=genes, columns=cols), ledger
+
+    reg = RuleRegistry(enabled_for_test=("B-01", "B-02", "B-03", "B-04"))
+    ev_b04 = create_test_batch_validation_evidence("B-04")
+    ev_b03 = create_test_batch_validation_evidence("B-03")
+
+    # Scenario 1: Unconfounded M-07 = 'none' (eligible)
+    mat_unconf, led_unconf = _build_fixture(
+        ["lesional", "normal", "lesional", "normal", "lesional", "normal"],
+        ["lesional", "normal", "lesional", "normal", "lesional", "normal"],
+    )
+    conds_unconf = [r["condition"] for r in led_unconf]
+    b01_before, _ = assess_b01_batch_diagnostics(mat_unconf, led_unconf, scope="E_BATCH_UNCONF", registry=reg)
+    sig_before = _condition_signal_metrics(mat_unconf, conds_unconf, true_fc)
+
+    b04_res, b04_rec = run_b04_combat_experimental(
+        mat_unconf,
+        led_unconf,
+        space="SP-T",
+        representations={"S1": "R4", "S2": "R4"},
+        log_base=2.0,
+        log_offset=1.0,
+        validation_evidence=ev_b04,
+        allow_test_validation_evidence=True,
+        synthetic_only_confirmed=True,
+        scope="E_BATCH_UNCONF",
+        registry=reg,
+    )
+    assert b04_res["correction_executed"] is True and b04_res["secondary_matrix"] is not None
+    b01_after, _ = assess_b01_batch_diagnostics(
+        b04_res["secondary_matrix"], led_unconf, scope="E_BATCH_UNCONF_AFTER", registry=reg
+    )
+    sig_after = _condition_signal_metrics(b04_res["secondary_matrix"], conds_unconf, true_fc)
+
+    # Scenario 1b: Unbalanced but unconfounded M-07 = 'none' (S1: 4 lesional / 2 normal; S2: 2 lesional / 4 normal)
+    mat_unbal, led_unbal = _build_fixture(
+        ["lesional", "lesional", "lesional", "lesional", "normal", "normal"],
+        ["lesional", "lesional", "normal", "normal", "normal", "normal"],
+    )
+    conds_unbal = [r["condition"] for r in led_unbal]
+    studies_unbal = [r["study"] for r in led_unbal]
+    b01_unbal_before, _ = assess_b01_batch_diagnostics(mat_unbal, led_unbal, scope="E_BATCH_UNBAL", registry=reg)
+    sig_unbal_before = _condition_signal_metrics(mat_unbal, conds_unbal, true_fc)
+
+    b04_unbal_res, b04_unbal_rec = run_b04_combat_experimental(
+        mat_unbal,
+        led_unbal,
+        space="SP-T",
+        representations={"S1": "R4", "S2": "R4"},
+        log_base=2.0,
+        log_offset=1.0,
+        validation_evidence=ev_b04,
+        allow_test_validation_evidence=True,
+        synthetic_only_confirmed=True,
+        scope="E_BATCH_UNBAL",
+        registry=reg,
+    )
+    assert b04_unbal_res["correction_executed"] is True and b04_unbal_res["secondary_matrix"] is not None
+    b01_unbal_after, _ = assess_b01_batch_diagnostics(
+        b04_unbal_res["secondary_matrix"], led_unbal, scope="E_BATCH_UNBAL_AFTER", registry=reg
+    )
+    sig_unbal_after = _condition_signal_metrics(b04_unbal_res["secondary_matrix"], conds_unbal, true_fc)
+    baseline_unbal = _batch_only_centering_baseline(mat_unbal, studies_unbal)
+    b01_unbal_baseline, _ = assess_b01_batch_diagnostics(
+        baseline_unbal, led_unbal, scope="E_BATCH_UNBAL_BASE", registry=reg
+    )
+    sig_unbal_baseline = _condition_signal_metrics(baseline_unbal, conds_unbal, true_fc)
+
+    # Scenario 2: Confounded M-07 = 'partial' (S2 has only normal samples -> ineligible)
+    mat_partial, led_partial = _build_fixture(
+        ["lesional", "normal", "lesional", "normal"],
+        ["normal", "normal", "normal", "normal"],
+    )
+    res_partial, _ = run_b04_combat_experimental(
+        mat_partial,
+        led_partial,
+        space="SP-T",
+        representations={"S1": "R4", "S2": "R4"},
+        log_base=2.0,
+        log_offset=1.0,
+        validation_evidence=ev_b04,
+        allow_test_validation_evidence=True,
+        synthetic_only_confirmed=True,
+        scope="E_BATCH_PARTIAL",
+        registry=reg,
+    )
+
+    # Scenario 3: Confounded M-07 = 'complete' (S1 all normal, S2 all lesional -> ineligible)
+    mat_complete, led_complete = _build_fixture(
+        ["normal", "normal", "normal", "normal"],
+        ["lesional", "lesional", "lesional", "lesional"],
+    )
+    res_complete, _ = run_b04_combat_experimental(
+        mat_complete,
+        led_complete,
+        space="SP-T",
+        representations={"S1": "R4", "S2": "R4"},
+        log_base=2.0,
+        log_offset=1.0,
+        validation_evidence=ev_b04,
+        allow_test_validation_evidence=True,
+        synthetic_only_confirmed=True,
+        scope="E_BATCH_COMPLETE",
+        registry=reg,
+    )
+
+    # Scenario 4: B-03 fail-closed contract on synthetic SP-C exact int64 counts
+    cnt_df = pd.DataFrame(
+        rng.integers(5, 500, size=(10, 12), dtype=np.int64),
+        index=[f"G{i+1}" for i in range(10)],
+        columns=mat_unconf.columns,
+        dtype=np.int64,
+    )
+    b03_res, _ = validate_b03_combat_seq_contract(
+        cnt_df,
+        led_unconf,
+        space="SP-C",
+        representations={"S1": "R1", "S2": "R1"},
+        validation_evidence=ev_b03,
+        allow_test_validation_evidence=True,
+        scope="E_BATCH_SPC_CONTRACT",
+        registry=reg,
+    )
+
+    return {
+        "experiment": "E-BATCH",
+        "seed": seed,
+        "data_class": "synthetic_only",
+        "policy_status": "evidence_only_no_auto_rule_change",
+        "unconfounded_m07_none": {
+            "b04_executed": b04_res["correction_executed"],
+            "b05_passed": bool(b04_res["b05_post_check"]["passed"]),
+            "primary_uncorrected_preserved": b04_res["primary_matrix"] is mat_unconf,
+            "before_b01": {
+                "total_variance_share_study": b01_before["variance_share"]["total_variance_share_study"],
+                "total_variance_share_condition": b01_before["variance_share"]["total_variance_share_condition"],
+                "pc1_r2_study": b01_before["pca"]["components"][0]["r2_study"],
+            },
+            "after_b01": {
+                "total_variance_share_study": b01_after["variance_share"]["total_variance_share_study"],
+                "total_variance_share_condition": b01_after["variance_share"]["total_variance_share_condition"],
+                "pc1_r2_study": b01_after["pca"]["components"][0]["r2_study"],
+            },
+            "condition_signal_before": sig_before,
+            "condition_signal_after": sig_after,
+            "b04_record_outcome": b04_rec.outcome.value,
+        },
+        "unbalanced_unconfounded_m07_none": {
+            "design": {"S1": {"lesional": 4, "normal": 2}, "S2": {"lesional": 2, "normal": 4}},
+            "b04_executed": b04_unbal_res["correction_executed"],
+            "b05_passed": bool(b04_unbal_res["b05_post_check"]["passed"]),
+            "primary_uncorrected_preserved": b04_unbal_res["primary_matrix"] is mat_unbal,
+            "before_b01": {
+                "total_variance_share_study": b01_unbal_before["variance_share"]["total_variance_share_study"],
+                "total_variance_share_condition": b01_unbal_before["variance_share"]["total_variance_share_condition"],
+                "pc1_r2_study": b01_unbal_before["pca"]["components"][0]["r2_study"],
+            },
+            "after_b01": {
+                "total_variance_share_study": b01_unbal_after["variance_share"]["total_variance_share_study"],
+                "total_variance_share_condition": b01_unbal_after["variance_share"]["total_variance_share_condition"],
+                "pc1_r2_study": b01_unbal_after["pca"]["components"][0]["r2_study"],
+            },
+            "baseline_b01": {
+                "total_variance_share_study": b01_unbal_baseline["variance_share"]["total_variance_share_study"],
+                "total_variance_share_condition": b01_unbal_baseline["variance_share"]["total_variance_share_condition"],
+            },
+            "condition_signal_before": sig_unbal_before,
+            "condition_signal_after": sig_unbal_after,
+            "condition_signal_batch_only_baseline": sig_unbal_baseline,
+            "b04_record_outcome": b04_unbal_rec.outcome.value,
+        },
+        "confounded_m07_partial": {
+            "b04_executed": res_partial["correction_executed"],
+            "secondary_matrix_none": res_partial["secondary_matrix"] is None,
+            "primary_uncorrected_preserved": res_partial["primary_matrix"] is mat_partial,
+            "failed_conditions": res_partial["b02_eligibility"]["failed_conditions"],
+        },
+        "confounded_m07_complete": {
+            "b04_executed": res_complete["correction_executed"],
+            "secondary_matrix_none": res_complete["secondary_matrix"] is None,
+            "primary_uncorrected_preserved": res_complete["primary_matrix"] is mat_complete,
+            "failed_conditions": res_complete["b02_eligibility"]["failed_conditions"],
+        },
+        "b03_spc_contract": {
+            "contract_valid": b03_res["contract_valid"],
+            "solver_implemented": b03_res["solver_implemented"],
+            "correction_executed": b03_res["correction_executed"],
+            "secondary_matrix_none": b03_res["secondary_matrix"] is None,
+        },
+    }
