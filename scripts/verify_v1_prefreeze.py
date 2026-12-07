@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,8 +40,24 @@ PROTECTED_T17_BASELINE: dict[str, str] = {
 }
 
 
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _validate_repo_path(path: Path, repo_root: Path) -> str | None:
+    """Reject symlinks and any path whose resolved target escapes repo_root."""
+    if path.is_symlink():
+        return f"{path.name} is a symlink (rejected)"
+    try:
+        root_resolved = repo_root.resolve()
+        path_resolved = path.resolve()
+        path_resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return f"{path.name} resolves outside repo_root"
+    return None
 
 
 def _run_git(args: list[str]) -> tuple[int, str, str]:
@@ -124,30 +141,130 @@ def _check_frozen_fixtures() -> dict:
     }
 
 
-def _check_rule_register() -> dict:
-    reg_path = REPO_ROOT / "src" / "bionexus" / "rules_register.json"
+def check_canonical_lockfile(
+    json_path: Path,
+    sha_path: Path,
+    *,
+    required_top_keys: tuple[str, ...] = (),
+    repo_root: Path | None = None,
+) -> dict:
+    """Strictly read-only canonical JSON + SHA-256 lockfile verification (never writes/repairs)."""
+    base_root = repo_root if repo_root is not None else json_path.parent
+    if json_path.is_symlink():
+        return {"status": "FAIL", "reason": f"{json_path.name} is a symlink (rejected)"}
+    if sha_path.is_symlink():
+        return {"status": "FAIL", "reason": f"{sha_path.name} is a symlink (rejected)"}
+    if not json_path.is_file() and not sha_path.is_file():
+        return {"status": "NOT_VERIFIABLE", "reason": f"{json_path.name} and {sha_path.name} not present"}
+    if not sha_path.is_file():
+        return {"status": "NOT_VERIFIABLE", "reason": f"{sha_path.name} missing (will not auto-generate)"}
+    if not json_path.is_file():
+        return {"status": "FAIL", "reason": f"{json_path.name} missing while {sha_path.name} exists"}
+
+    for candidate in (json_path, sha_path):
+        err = _validate_repo_path(candidate, base_root)
+        if err is not None:
+            return {"status": "FAIL", "reason": err}
+
+    try:
+        doc = json.loads(json_path.read_text(encoding="utf-8"))
+        pinned = sha_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {"status": "FAIL", "reason": f"unreadable or malformed JSON/lockfile: {exc}"}
+    if not SHA256_HEX_RE.fullmatch(pinned):
+        return {"status": "FAIL", "reason": f"{sha_path.name} is not a valid lowercase 64-char SHA-256 hex string"}
+    if not isinstance(doc, dict):
+        return {"status": "FAIL", "reason": f"{json_path.name} top-level must be a JSON object"}
+    missing = [k for k in required_top_keys if k not in doc]
+    if missing:
+        return {"status": "FAIL", "reason": f"{json_path.name} missing required keys: {missing}"}
+    canonical = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    actual = hashlib.sha256(canonical).hexdigest()
+    if actual != pinned:
+        return {
+            "status": "FAIL",
+            "reason": f"{json_path.name} canonical SHA-256 mismatch against {sha_path.name}",
+            "expected_sha256": pinned,
+            "actual_sha256": actual,
+        }
+    return {"status": "PASS", "sha256": actual, "pinned_sha256": pinned, "doc": doc}
+
+
+def _check_rule_register(repo_root: Path = REPO_ROOT) -> dict:
+    reg_path = repo_root / "src" / "bionexus" / "rules_register.json"
+    sha_lock_file = repo_root / "rules_register.sha256"
+    if reg_path.is_symlink():
+        return {"status": "FAIL", "reason": "rules_register.json is a symlink (rejected)"}
+    if sha_lock_file.is_symlink():
+        return {"status": "FAIL", "reason": "rules_register.sha256 is a symlink (rejected)"}
     if not reg_path.is_file():
         return {"status": "NOT_VERIFIABLE", "reason": "rules_register.json missing"}
-    rows = json.loads(reg_path.read_text(encoding="utf-8"))
-    reg = RuleRegistry()
-    enabled_gated_or_cond = [
-        r["id"]
-        for r in rows
-        if r["status"] in {RuleStatus.ACCEPT_GATED.value, RuleStatus.CONDITIONAL.value}
-        and reg.is_enabled(r["id"])
-    ]
+
+    reg_err = _validate_repo_path(reg_path, repo_root)
+    if reg_err is not None:
+        return {"status": "FAIL", "reason": reg_err}
+    if sha_lock_file.exists():
+        lock_err = _validate_repo_path(sha_lock_file, repo_root)
+        if lock_err is not None:
+            return {"status": "FAIL", "reason": lock_err}
+
+    try:
+        rows = json.loads(reg_path.read_text(encoding="utf-8"))
+        actual_sha = _sha256_file(reg_path)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {"status": "FAIL", "reason": f"unreadable or malformed rules_register.json: {exc}"}
+
+    if not isinstance(rows, list):
+        return {"status": "FAIL", "reason": "rules_register.json top-level must be a JSON array"}
+
+    repo_status_map: dict[str, RuleStatus] = {}
     counts: dict[str, int] = {}
-    for r in rows:
-        counts[r["status"]] = counts.get(r["status"], 0) + 1
-    sha_lock_file = REPO_ROOT / "rules_register.sha256"
-    lock_status = (
-        "PASS"
-        if (sha_lock_file.is_file() and sha_lock_file.read_text(encoding="utf-8").strip() == _sha256_file(reg_path))
-        else ("FAIL" if sha_lock_file.is_file() else "NOT_VERIFIABLE")
-    )
+    repo_explicit_enabled: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not isinstance(row.get("status"), str):
+            return {"status": "FAIL", "reason": "rules_register.json contains malformed rule entry"}
+        try:
+            st = RuleStatus(row["status"])
+        except ValueError as exc:
+            return {"status": "FAIL", "reason": f"rules_register.json invalid rule status: {exc}"}
+        rid = row["id"]
+        if rid in repo_status_map:
+            return {"status": "FAIL", "reason": f"rules_register.json duplicate rule id: {rid}"}
+        repo_status_map[rid] = st
+        counts[st.value] = counts.get(st.value, 0) + 1
+        if st in {RuleStatus.ACCEPT_GATED, RuleStatus.CONDITIONAL} and (
+            row.get("enabled") is True or row.get("default_enabled") is True
+        ):
+            repo_explicit_enabled.add(rid)
+
+    reg = RuleRegistry()
+    unexpectedly_enabled: set[str] = set(repo_explicit_enabled)
+    for rid, st in repo_status_map.items():
+        if st in {RuleStatus.ACCEPT_GATED, RuleStatus.CONDITIONAL}:
+            if rid in reg._rules and reg.is_enabled(rid):
+                unexpectedly_enabled.add(rid)
+    for rid, meta in reg._rules.items():
+        if meta["status"] in {RuleStatus.ACCEPT_GATED, RuleStatus.CONDITIONAL}:
+            if reg.is_enabled(rid) or repo_status_map.get(rid) is RuleStatus.ACCEPT_M1:
+                unexpectedly_enabled.add(rid)
+    enabled_gated_or_cond = sorted(unexpectedly_enabled)
+
+    if sha_lock_file.is_file():
+        try:
+            pinned = sha_lock_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            lock_status = "FAIL"
+        else:
+            lock_status = "PASS" if (SHA256_HEX_RE.fullmatch(pinned) and pinned == actual_sha) else "FAIL"
+    elif sha_lock_file.exists():
+        lock_status = "FAIL"
+    else:
+        lock_status = "NOT_VERIFIABLE"
+
+    ok = (len(enabled_gated_or_cond) == 0) and (lock_status != "FAIL")
     return {
-        "status": "PASS" if not enabled_gated_or_cond else "FAIL",
-        "sha256": _sha256_file(reg_path),
+        "status": "PASS" if ok else "FAIL",
+        "sha256": actual_sha,
         "status_counts": counts,
         "gated_and_conditional_disabled_by_default": len(enabled_gated_or_cond) == 0,
         "unexpectedly_enabled_rules": enabled_gated_or_cond,
@@ -330,18 +447,165 @@ def _run_dual_repro() -> dict:
         return {"status": "PASS" if all_ok else "FAIL", "spaces": results}
 
 
-def _check_governance_baselines() -> dict:
-    """Report NOT_VERIFIABLE when freeze/governance artifacts do not exist in the repository."""
+def _has_valid_approver(entry: dict) -> bool:
+    approver = entry.get("approved_by")
+    return isinstance(approver, str) and bool(approver.strip())
+
+
+def check_governance_manifest(repo_root: Path = REPO_ROOT) -> dict:
+    """Verify canonical V1_GOVERNANCE_DECISIONS.json + lockfile and track external pending approvals."""
+    res = check_canonical_lockfile(
+        repo_root / "V1_GOVERNANCE_DECISIONS.json",
+        repo_root / "V1_GOVERNANCE_DECISIONS.sha256",
+        required_top_keys=("schema", "recorded_at_utc", "authority_basis", "decisions"),
+        repo_root=repo_root,
+    )
+    if res["status"] != "PASS":
+        return res
+    doc = res.pop("doc")
+    if doc.get("schema") != "bionexus.v1_governance_decisions.v1":
+        return {"status": "FAIL", "reason": f"V1_GOVERNANCE_DECISIONS.json unexpected schema: {doc.get('schema')!r}"}
+    decisions = doc.get("decisions")
+    required_ids = ("OD-1", "OD-3", "OD-4", "R-03", "T-05", "B-03")
+    if not isinstance(decisions, dict) or any(rid not in decisions for rid in required_ids):
+        missing = [rid for rid in required_ids if not isinstance(decisions, dict) or rid not in decisions]
+        return {"status": "FAIL", "reason": f"V1_GOVERNANCE_DECISIONS.json missing decisions: {missing}"}
+
+    for rid, entry in decisions.items():
+        if not isinstance(entry, dict):
+            return {"status": "FAIL", "reason": f"V1_GOVERNANCE_DECISIONS.json decision {rid!r} must be a JSON object"}
+        raw_status = entry.get("status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            return {"status": "FAIL", "reason": f"V1_GOVERNANCE_DECISIONS.json decision {rid!r} missing valid status"}
+        norm_status = raw_status.strip().lower()
+        if norm_status == "approved" or norm_status.startswith("approved_"):
+            if not _has_valid_approver(entry):
+                return {
+                    "status": "FAIL",
+                    "reason": f"V1_GOVERNANCE_DECISIONS.json decision {rid!r} claims approved without non-empty approved_by",
+                }
+
+    pending_external: list[str] = []
+    if str(decisions["OD-3"]["status"]).strip().lower().startswith("pending") or not _has_valid_approver(decisions["OD-3"]):
+        pending_external.append("od3_unseen_accession_resolution")
+    if str(decisions["OD-4"]["status"]).strip().lower().startswith("pending") or not _has_valid_approver(decisions["OD-4"]):
+        pending_external.append("od4_supervisor_review_and_j03_freeze")
+
+    return {
+        "status": "PASS",
+        "schema": doc["schema"],
+        "sha256": res["sha256"],
+        "pinned_sha256": res["pinned_sha256"],
+        "recorded_decision_ids": sorted(decisions.keys()),
+        "v1_conservative_statuses": {k: str(decisions[k]["status"]) for k in required_ids},
+        "external_pending_approvals": pending_external,
+    }
+
+
+def check_set_b_preregistration(repo_root: Path = REPO_ROOT) -> dict:
+    """Verify canonical SET_B_PREREGISTRATION.json + lockfile (metadata policy only, no datasets opened)."""
+    res = check_canonical_lockfile(
+        repo_root / "SET_B_PREREGISTRATION.json",
+        repo_root / "SET_B_PREREGISTRATION.sha256",
+        required_top_keys=(
+            "schema",
+            "data_access_status",
+            "pool_structure",
+            "required_role_slots",
+            "leakage_and_exclusion_policy",
+            "pre_registered_acceptance_criteria",
+        ),
+        repo_root=repo_root,
+    )
+    if res["status"] != "PASS":
+        return res
+    doc = res.pop("doc")
+    if doc.get("schema") != "bionexus.set_b_preregistration.v1":
+        return {"status": "FAIL", "reason": f"SET_B_PREREGISTRATION.json unexpected schema: {doc.get('schema')!r}"}
+    if doc.get("data_access_status") != "metadata_policy_only_no_datasets_opened":
+        return {"status": "FAIL", "reason": "SET_B_PREREGISTRATION.json data_access_status unexpected"}
+    pool_structure = doc.get("pool_structure")
+    if not isinstance(pool_structure, dict):
+        return {"status": "FAIL", "reason": "SET_B_PREREGISTRATION.json pool_structure must be a JSON object"}
+    for pool_name in ("B_main", "B_reserve"):
+        pool = pool_structure.get(pool_name)
+        if not isinstance(pool, dict):
+            return {"status": "FAIL", "reason": f"SET_B_PREREGISTRATION.json missing pool {pool_name!r}"}
+        eval_limit = pool.get("evaluation_limit")
+        if isinstance(eval_limit, bool) or eval_limit != 1:
+            return {"status": "FAIL", "reason": f"SET_B_PREREGISTRATION.json {pool_name}.evaluation_limit must be 1"}
+        if pool.get("tuning_permitted") is not False:
+            return {"status": "FAIL", "reason": f"SET_B_PREREGISTRATION.json {pool_name}.tuning_permitted must be false"}
+    role_slots = doc.get("required_role_slots")
+    if not isinstance(role_slots, dict):
+        return {"status": "FAIL", "reason": "SET_B_PREREGISTRATION.json required_role_slots must be a JSON object"}
+    return {
+        "status": "PASS",
+        "schema": doc["schema"],
+        "sha256": res["sha256"],
+        "pinned_sha256": res["pinned_sha256"],
+        "data_access_status": doc["data_access_status"],
+        "accession_selection_status": doc.get("accession_selection_status"),
+        "role_slots": sorted(role_slots.keys()),
+    }
+
+
+def _check_governance_baselines(
+    repo_root: Path = REPO_ROOT,
+    *,
+    gov_manifest: dict | None = None,
+    set_b: dict | None = None,
+) -> dict:
+    """Report signed manifest status, freeze tag status, and honest pending external approvals."""
     rc_tag, tags_out, _ = _run_git(["tag", "--points-at", "HEAD"])
     has_v1_tag = rc_tag == 0 and any("v1.0" in t or "freeze" in t.lower() for t in tags_out.splitlines())
-    set_b_path = REPO_ROOT / "SET_B_PREREGISTRATION.json"
+    gov_m = gov_manifest if gov_manifest is not None else check_governance_manifest(repo_root)
+    set_b_res = set_b if set_b is not None else check_set_b_preregistration(repo_root)
+    pending_ext = set(gov_m.get("external_pending_approvals", []))
+
+    gov_status = gov_m.get("status")
+    if "od3_unseen_accession_resolution" in pending_ext:
+        od3_status = "PENDING_EXTERNAL"
+        od3_reason = "external Owner resolution pending (conflicting accession conservatively kept in locked U)"
+    elif gov_status == "PASS":
+        od3_status = "PASS"
+        od3_reason = "external Owner resolution recorded in signed governance manifest"
+    else:
+        od3_status = gov_status
+        od3_reason = gov_m.get("reason", "governance manifest missing or invalid")
+
+    if "od4_supervisor_review_and_j03_freeze" in pending_ext:
+        od4_status = "PENDING_EXTERNAL"
+        od4_reason = "external Supervisor review pending; J-03 retains pending_od4_supervisor_review tag"
+    elif gov_status == "PASS":
+        od4_status = "PASS"
+        od4_reason = "external Supervisor review recorded in signed governance manifest"
+    else:
+        od4_status = gov_status
+        od4_reason = gov_m.get("reason", "governance manifest missing or invalid")
+
     return {
-        "od1_batch_policy_amendment": {"status": "NOT_VERIFIABLE", "reason": "no signed OD-1 decision artifact in repository"},
-        "od3_unseen_accession_resolution": {"status": "NOT_VERIFIABLE", "reason": "restricted U accession ledger is external to repository"},
-        "od4_supervisor_review_and_j03_freeze": {"status": "NOT_VERIFIABLE", "reason": "J-03 catalogue remains pending_od4_supervisor_review"},
+        "od1_batch_policy_amendment": {
+            "status": "PASS" if gov_status == "PASS" else gov_status,
+            "v1_disposition": gov_m.get("v1_conservative_statuses", {}).get("OD-1", "unknown"),
+            "reason": "V1 keeps B-02..B-04 disabled by default; locked §28 baseline unchanged"
+            if gov_status == "PASS"
+            else gov_m.get("reason", "governance manifest missing or invalid"),
+        },
+        "od3_unseen_accession_resolution": {
+            "status": od3_status,
+            "reason": od3_reason,
+        },
+        "od4_supervisor_review_and_j03_freeze": {
+            "status": od4_status,
+            "reason": od4_reason,
+        },
         "set_b_preregistration_criteria": {
-            "status": "PASS" if set_b_path.is_file() else "NOT_VERIFIABLE",
-            "reason": "present" if set_b_path.is_file() else "no pre-registered Set B criteria file present",
+            "status": set_b_res.get("status"),
+            "sha256": set_b_res.get("sha256"),
+            "reason": "hash-locked metadata preregistration verified (no datasets opened)"
+            if set_b_res.get("status") == "PASS"
+            else set_b_res.get("reason", "missing or invalid Set B preregistration"),
         },
         "v1_0_freeze_tag": {
             "status": "PASS" if has_v1_tag else "NOT_VERIFIABLE",
@@ -350,20 +614,23 @@ def _check_governance_baselines() -> dict:
     }
 
 
-def collect_prefreeze_report() -> dict:
+def collect_prefreeze_report(repo_root: Path = REPO_ROOT) -> dict:
     git_state = _check_git_state()
     protected = _check_protected_t17()
     fixtures = _check_frozen_fixtures()
-    register = _check_rule_register()
+    register = _check_rule_register(repo_root)
     coverage = _check_coverage()
     repro = _run_dual_repro()
-    gov = _check_governance_baselines()
+    gov_manifest = check_governance_manifest(repo_root)
+    set_b = check_set_b_preregistration(repo_root)
+    gov = _check_governance_baselines(repo_root, gov_manifest=gov_manifest, set_b=set_b)
 
-    technical_checks = [protected, fixtures, register, coverage, repro]
+    technical_checks = [protected, fixtures, register, coverage, repro, gov_manifest, set_b]
     technical_pass = all(c["status"] == "PASS" for c in technical_checks)
     not_verifiable = [k for k, v in gov.items() if v["status"] == "NOT_VERIFIABLE"]
     if register.get("external_lockfile_status") == "NOT_VERIFIABLE":
         not_verifiable.append("rules_register_external_sha256_lockfile")
+    external_pending = [k for k, v in gov.items() if v["status"] == "PENDING_EXTERNAL"]
 
     return {
         "read_only": True,
@@ -374,7 +641,10 @@ def collect_prefreeze_report() -> dict:
         "rule_register": register,
         "coverage_gates": coverage,
         "dual_run_reproducibility": repro,
+        "governance_manifest": gov_manifest,
+        "set_b_preregistration": set_b,
         "governance_baselines": gov,
+        "external_pending_approvals": external_pending,
         "not_verifiable_items": not_verifiable,
     }
 
@@ -400,7 +670,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rule register disabled defaults: {report['rule_register']['status']}")
         print(f"Coverage gates (AC8 15 + ACCEPT_M1 25): {report['coverage_gates']['status']}")
         print(f"Dual-run reproducibility (SP-T/SP-P/SP-C): {report['dual_run_reproducibility']['status']}")
-        print(f"NOT_VERIFIABLE governance baselines: {', '.join(report['not_verifiable_items']) or 'none'}")
+        print(f"Governance manifest lockfile: {report['governance_manifest']['status']}")
+        print(f"Set B preregistration lockfile: {report['set_b_preregistration']['status']}")
+        print(f"External pending approvals: {', '.join(report['external_pending_approvals']) or 'none'}")
+        print(f"NOT_VERIFIABLE items: {', '.join(report['not_verifiable_items']) or 'none'}")
         print(f"Technical pre-freeze overall: {'PASS' if report['technical_prefreeze_pass'] else 'FAIL'}")
 
     return 0 if report["technical_prefreeze_pass"] else 1

@@ -1,0 +1,52 @@
+{
+  "schema": "bionexus.set_b_preregistration.v1",
+  "recorded_at_utc": "2026-12-07T15:10:00Z",
+  "data_access_status": "metadata_policy_only_no_datasets_opened",
+  "accession_selection_status": "pending_external_curation_and_od3_check",
+  "pool_structure": {
+    "B_main": {
+      "purpose": "Single evaluate-once independent validation of frozen V1.0 rules prior to any tuning or repair.",
+      "evaluation_limit": 1,
+      "tuning_permitted": false
+    },
+    "B_reserve": {
+      "purpose": "Held unopened; used only if a frozen rule fails on B_main and is re-released as a newly frozen rule version.",
+      "evaluation_limit": 1,
+      "tuning_permitted": false
+    }
+  },
+  "required_role_slots": {
+    "B_counts_pair": {
+      "representation": "R1 integer raw counts (SP-C / SP-P)",
+      "count": 2,
+      "requirements": "Common condition and human tissue, Ensembl or HGNC symbol identifiers; validates M-05, M-07, SP-C/SP-P, and structural B-01/B-02 eligibility."
+    },
+    "B_tpm_study": {
+      "representation": "R4 TPM or R5 RPKM/FPKM (SP-T)",
+      "count": 1,
+      "requirements": "Ensembl identifiers, complete feature universe documentation, matching human tissue."
+    },
+    "B_negative_tissue": {
+      "representation": "Bulk RNA-seq gene matrix",
+      "count": 1,
+      "requirements": "Disjoint human tissue (e.g., blood vs skin); must trigger M-03.common_tissue BLOCKED -> J-04 incompatible and zero integrated matrix."
+    },
+    "B_negative_disease_or_confounded": {
+      "representation": "Bulk RNA-seq gene matrix",
+      "count": 1,
+      "requirements": "Different condition/confounded design; must trigger M-07 complete/partial warning or J-04 requires_manual_review and fail B-02 condition 3."
+    }
+  },
+  "leakage_and_exclusion_policy": {
+    "unseen_set_u_exclusion": "Every candidate accession must pass string-comparison exclusion against the locked Set U accession list and OD-3 conflicting accession before download or opening.",
+    "development_set_a_exclusion": "No Set A accession (A1-A6) may enter Set B.",
+    "donor_overlap_status": "Cross-study donor overlap remains unverified ([NV]) unless study-qualified donor identifiers exist in public metadata."
+  },
+  "pre_registered_acceptance_criteria": {
+    "ACCEPT_M1_25_rules": "All 25 ACCEPT_M1 rules operate without crash, preserve SHA-256 input immutability (G-04), emit deterministic outputs (V-01), enforce J-04 outcome precedence, and close gates on negative cases.",
+    "N-01_N-02_N-03": "Exact identifier mapping on pinned annotation; zero ambiguous gene merges; N-03 preserves count/TPM totals or fails closed (step 4).",
+    "T-01_T-02_T-03": "Exact per-sample closure on study-own uploaded universe; R2 never rounded; logged outputs finite and >= log2(c).",
+    "B-01": "Descriptive PCA/RLE/variance share numbers emitted without invented strong/weak cut-offs.",
+    "B-02_B-03_B-04": "Remain disabled unless OD-1/OD-4 signed AND synthetic/Set B criteria pass; confounded groups never enter correction; uncorrected primary matrix always preserved and passes B-05."
+  }
+}

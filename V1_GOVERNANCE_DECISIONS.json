@@ -1,0 +1,61 @@
+{
+  "schema": "bionexus.v1_governance_decisions.v1",
+  "recorded_at_utc": "2026-12-07T15:10:00Z",
+  "branch": "implementation/m1-intake",
+  "authority_basis": "Delegated Phase 5B V1-scope engineering/scientific execution authority for conservative V1 defaults and formal deferrals; zero external Owner or Supervisor approvals are fabricated.",
+  "decisions": {
+    "OD-1": {
+      "decision_ref": "DR-10",
+      "topic": "Eligibility-gated automatic batch correction amendments to locked specification (§28, §3, §4, §61.12, §22)",
+      "status": "deferred_for_v1_keep_disabled",
+      "v1_disposition": "Ship V1 with B-02, B-03, and B-04 disabled by default; preserve locked manual/non-automatic baseline text unchanged and always output uncorrected primary matrices.",
+      "external_approval_required_for_activation": true,
+      "approved_by": null
+    },
+    "OD-3": {
+      "decision_ref": "DR-12",
+      "topic": "Resolution of Stage 1 accession appearing in locked Unseen set U and U1-U3 composition",
+      "status": "pending_external_owner_record",
+      "v1_disposition": "Conservatively treat the conflicting accession as locked U and exclude from all development and Set B activities.",
+      "external_dependency": true,
+      "approved_by": null
+    },
+    "OD-4": {
+      "decision_ref": "DR-13",
+      "topic": "Supervisor review of T-* and B-* rules and formal freeze of J-03 L1-L6 material-limitation catalogue",
+      "status": "pending_external_supervisor_review",
+      "v1_disposition": "All preparatory J-03 L1-L6 outputs and Phase 4/5A T-*/B-* evidence bundles are complete; J-03 retains explicit pending_od4_supervisor_review tag until external supervisor sign-off.",
+      "external_dependency": true,
+      "preparatory_artifacts_complete": true,
+      "approved_by": null
+    },
+    "R-03": {
+      "decision_ref": "Plan §3.4",
+      "topic": "Constant-sum column evidence (CONDITIONAL rule, M2 deadline)",
+      "status": "deferred_for_v1",
+      "v1_disposition": "Formally deferred for V1 per Plan §3.4 (missed M2 deadline); remains disabled in rules_register.json and R-02 documentation-first gating holds.",
+      "external_dependency": false
+    },
+    "T-05": {
+      "decision_ref": "Plan §3.4",
+      "topic": "Gene-length bridge between count-derived and length-normalized spaces (CONDITIONAL rule, E-A6 / M3 deadline)",
+      "status": "deferred_for_v1",
+      "v1_disposition": "Formally deferred for V1 per Plan §3.4 (missed M3 deadline; E-A6 deferred); cross-space mixes emit separate tracks with exact unlocking requirements.",
+      "external_dependency": false
+    },
+    "B-03": {
+      "decision_ref": "Plan §5.3 / Phase 5A",
+      "topic": "ComBat-seq batch correction on SP-C integer counts (ACCEPT_GATED)",
+      "status": "deferred_for_v1_contract_only",
+      "v1_disposition": "Fail-closed structural contract interface only (SP-C int64 + B-02 + B-05 validation) without R/SciPy dependencies; remains disabled by default.",
+      "external_dependency": true
+    },
+    "E-UNIV_E-OFFSET_E-BATCH_synthetic": {
+      "decision_ref": "Plan §2.8 / Phase 4 / Phase 5A",
+      "topic": "Synthetic-only parameter and sensitivity experiments",
+      "status": "synthetic_evidence_recorded_defaults_unchanged",
+      "v1_disposition": "E-UNIV synthetic evidence supports study-own-universe closure; E-OFFSET A3/A6 and E-BATCH Set B components remain deferred until external authorization/post-freeze Set B.",
+      "external_dependency": false
+    }
+  }
+}
