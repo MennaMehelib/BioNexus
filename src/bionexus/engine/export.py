@@ -132,6 +132,11 @@ def render_html(run_dir: Path) -> str:
         pair_label = " | ".join(item.get("pair") or [])
         state = str(item.get("state", "unknown"))
         gate = "Open" if item.get("passes_integration_gate") else "Closed"
+        j01 = item.get("j01_grades") or {}
+        j01_text = (
+            f"T={j01.get('T')}, Q={j01.get('Q')}, J={j01.get('J')}"
+            if j01 else "-"
+        )
         non_pass = [
             f"{r.get('check_id')}: {r.get('outcome')} ({r.get('decision_basis')})"
             for r in item.get("records", [])
@@ -140,6 +145,7 @@ def render_html(run_dir: Path) -> str:
         pair_rows.append([
             f"<code>{_esc(pair_label)}</code>",
             _state_badge(state),
+            f"<code>{_esc(j01_text)}</code>",
             _esc(gate),
             _esc("; ".join(non_pass[:5]) if non_pass else "All checks passed"),
         ])
@@ -155,12 +161,18 @@ def render_html(run_dir: Path) -> str:
             "PASS" if (integ and integ.get("validation_passed")) else "FAIL/Not built"
         )
         mat_sha = (integ or {}).get("matrix_sha256") or ""
+        g_j01 = (integ or g).get("j01_grades") or {}
+        g_j01_text = (
+            f"T={g_j01.get('T')}, Q={g_j01.get('Q')}, J={g_j01.get('J')}"
+            if g_j01 else "-"
+        )
         group_rows.append([
             f"<code>{_esc(gid)}</code> ({_esc(g.get('role', ''))})",
             _esc(", ".join(g.get("studies") or [])),
             _esc(", ".join(g.get("common_tissues") or [])),
             _esc((integ or {}).get("integrated_samples", g.get("samples", 0))),
             _esc((integ or {}).get("shared_genes", g.get("shared_genes", 0))),
+            f"<code>{_esc(g_j01_text)}</code>",
             _esc(v01),
             f'<code class="hash">{_esc(mat_sha[:16] + "..." if mat_sha else "-")}</code>',
         ])
@@ -190,7 +202,42 @@ def render_html(run_dir: Path) -> str:
         for lim in st.get("limitations") or []:
             if lim not in limitations:
                 limitations.append(lim)
-    lim_html = (
+
+    j03_dedup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    j03_cat_status = "pending_od4_supervisor_review"
+    for g in (groups_doc.get("integrated") or planned_groups):
+        j03 = g.get("j03_limitations") or {}
+        if j03.get("catalogue_validation_status"):
+            j03_cat_status = str(j03["catalogue_validation_status"])
+        for it in j03.get("items") or []:
+            k = (str(it.get("code", "")), str(it.get("rule_id", "")), str(it.get("status", "")), str(it.get("reason", "")))
+            j03_dedup[k] = it
+    for p in pairs:
+        j03 = p.get("j03_limitations") or {}
+        if j03.get("catalogue_validation_status"):
+            j03_cat_status = str(j03["catalogue_validation_status"])
+        for it in j03.get("items") or []:
+            k = (str(it.get("code", "")), str(it.get("rule_id", "")), str(it.get("status", "")), str(it.get("reason", "")))
+            j03_dedup[k] = it
+    j03_rows = [
+        [
+            f"<code>{_esc(j03_dedup[k].get('code'))}</code>",
+            _esc(j03_dedup[k].get("category")),
+            _esc(j03_dedup[k].get("rule_id")),
+            _esc(j03_dedup[k].get("status")),
+            _esc(j03_dedup[k].get("reason")),
+        ]
+        for k in sorted(j03_dedup)
+    ]
+    j03_html = (
+        f'<p class="muted">J-03 L1&ndash;L6 catalogue validation status: '
+        f'<code>{_esc(j03_cat_status)}</code></p>'
+        + _render_table(["Code", "Category", "Rule", "Status", "Details"], j03_rows, "No structured J-03 limitations recorded.")
+        if j03_rows
+        else ""
+    )
+
+    lim_html = j03_html + (
         "<ul>" + "".join(f"<li>{_esc(lim)}</li>" for lim in limitations) + "</ul>"
         if limitations
         else '<p class="muted">No additional study or group limitations recorded.</p>'
@@ -280,13 +327,13 @@ def render_html(run_dir: Path) -> str:
   </section>
 
   <section>
-    <h2>2. Pairwise Compatibility (J-04)</h2>
-    {_render_table(['Pair', 'State', 'Integration Gate', 'Key Findings'], pair_rows, 'No admitted study pairs to compare.')}
+    <h2>2. Pairwise Compatibility (J-04 &amp; J-01)</h2>
+    {_render_table(['Pair', 'State', 'J-01 (T / Q / J)', 'Integration Gate', 'Key Findings'], pair_rows, 'No admitted study pairs to compare.')}
   </section>
 
   <section>
     <h2>3. Groups &amp; V-01 Validation</h2>
-    {_render_table(['Group', 'Studies', 'Common Tissues', 'Samples', 'Shared Genes', 'V-01 Validation', 'Integrated Matrix SHA-256'], group_rows, 'No valid integration group planned or built.')}
+    {_render_table(['Group', 'Studies', 'Common Tissues', 'Samples', 'Shared Genes', 'J-01 (T / Q / J)', 'V-01 Validation', 'Integrated Matrix SHA-256'], group_rows, 'No valid integration group planned or built.')}
   </section>
 
   <section>

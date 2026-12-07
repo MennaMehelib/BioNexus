@@ -26,15 +26,25 @@ class PairAssessment:
     right: str
     records: tuple[AssessmentRecord, ...]
     state: State
+    j01_grades: dict | None = None
+    j03_limitations: dict | None = None
 
     @property
     def passes_gate(self) -> bool:
         return self.state in GATE_STATES
 
     def to_dict(self) -> dict:
-        return {"pair": [self.left, self.right], "state": self.state.value,
-                "passes_integration_gate": self.passes_gate,
-                "records": [r.to_dict() for r in self.records]}
+        out = {
+            "pair": [self.left, self.right],
+            "state": self.state.value,
+            "passes_integration_gate": self.passes_gate,
+            "records": [r.to_dict() for r in self.records],
+        }
+        if self.j01_grades is not None:
+            out["j01_grades"] = self.j01_grades
+        if self.j03_limitations is not None:
+            out["j03_limitations"] = self.j03_limitations
+        return out
 
 
 def _mapping_claim(run: StudyRun) -> ComponentClaim:
@@ -125,8 +135,44 @@ def assess_pair(left: StudyRun, right: StudyRun) -> PairAssessment:
             limitations=tuple(f"{s}: {x}" for s, xs in tissue_evidence.items() for x in xs),
             decision_basis="tissue identity matched through an approved label map; "
                            "documented tissue-evidence differences are reported"))
-    return PairAssessment(left.study_id, right.study_id, tuple(records),
-                          combine_outcomes(records))
+    state = combine_outcomes(records)
+    from .integrate import (
+        assess_donor_overlap,
+        build_group_ledger_preview,
+        build_j03_limitations,
+        grade_j01,
+        study_condition_structure,
+    )
+    pair_studies = [left.study_id, right.study_id]
+    pair_runs = {left.study_id: left, right.study_id: right}
+    preview_ledger = build_group_ledger_preview(pair_studies, pair_runs)
+    structure = study_condition_structure(preview_ledger)
+    donor_overlap = assess_donor_overlap(preview_ledger)
+    passes = state in GATE_STATES
+    j01 = grade_j01(
+        pair_studies,
+        pair_runs,
+        records=records,
+        passes_gate=passes,
+        structure=structure,
+        donor_overlap=donor_overlap,
+    )
+    j03 = build_j03_limitations(
+        pair_studies,
+        pair_runs,
+        records=records,
+        structure=structure,
+        donor_overlap=donor_overlap,
+        space=left.space if left.space == right.space else None,
+    )
+    return PairAssessment(
+        left.study_id,
+        right.study_id,
+        tuple(records),
+        state,
+        j01_grades=j01,
+        j03_limitations=j03,
+    )
 
 
 def _bron_kerbosch(r: set, p: set, x: set, adj: dict, out: list) -> None:

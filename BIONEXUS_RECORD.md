@@ -656,3 +656,26 @@ This milestone closes formal review and J-02 claim handoff for these two A3 prop
 - **M1 AC8 coverage gate (`python -B scripts/coverage_report.py`):** Exited `0` (`AC8 overall: PASS`).
 - **Protected T1.7 & frozen `F01`–`F31` fixtures:** `git diff --name-status 63df4c0..HEAD -- src/bionexus/metadata.py src/bionexus/duplicates.py tests/unit/test_metadata.py tests/unit/test_duplicates.py tests/integration/fixtures/` empty; recomputed SHA-256 hashes verified unchanged (`metadata.py = 9F6315...`, `duplicates.py = C94E79...`, `test_metadata.py = 5A75D5...`, `test_duplicates.py = 8A3F2F...`).
 - **Governance boundaries preserved:** No real `A3`/`A5` datasets accessed; no batch correction (`B-03`/`B-04`) implemented or activated; all `ACCEPT-GATED` and `CONDITIONAL` rules remain disabled by default.
+
+
+## 2026-12-07 | Phase 2 Completion (`J-01` T/Q/J Grading & `J-03` L1–L6 Material Limitations)
+
+**Independently implemented and verified on branch `implementation/m1-intake` using synthetic fixtures only, strictly within Owner Phase 2 conditions.**
+
+### 1. Files Modified / Created (Zero Protected Files Touched)
+- `src/bionexus/engine/integrate.py`: Added canonical `J03_CATALOGUE` (`L1`–`L6`), `build_group_ledger_preview()`, `grade_j01()`, and `build_j03_limitations()`; wired `"j01_grades"`, `"j03_limitations"`, and `"J-03"` into `groups/<gid>/manifest.json` and `integrate_group()` return summary.
+- `src/bionexus/engine/compat.py`: Extended `PairAssessment` (`j01_grades`, `j03_limitations`) and `assess_pair()` without altering `combine_outcomes()` (`J-04`) or `GATE_STATES`.
+- `src/bionexus/engine/run.py`: Attached `j01_grades` and `j03_limitations` to planned groups in `groups.json` (both `assess` and `integrate` modes) and rendered `J-01` and coded `J-03` (`L1`–`L6`, marked `pending_od4_supervisor_review`) sections in `report.md`.
+- `src/bionexus/engine/export.py`: Rendered `J-01 (T / Q / J)` columns and structured `J-03` L1–L6 table (with explicit `pending_od4_supervisor_review` status) in XSS-escaped `render_html()`.
+- `tests/unit/test_phase2_j01_j03.py`: Added 4 comprehensive synthetic tests covering `T`/`Q`/`J` separation (`Q=conditional` keeping `J=suitable`), strict distinction between `overlap_detected`, `no_overlap_detected`, and `not_assessed` in both `J-01` and `J-03.L3`, all six `L1`–`L6` categories, `J-04` gate invariance, determinism, cross-format JSON/Markdown/HTML consistency, XSS escaping, `verify_run`, `export_bundle`, and `verify_bundle`.
+
+### 2. Design Decisions & Governance Compliance
+- **Conceptually separate `T` / `Q` / `J` grades:** `T` reflects technical/structural admissibility (`compatible` / `conditional` / `needs_review` / `incompatible`); `Q` reflects quantitative/methodological comparability (`high` / `conditional` / `not_assessable` / `incompatible`); `J` reflects joint statistical inference suitability (`suitable` / `limited` / `not_suitable`), determined by integration gate, `M-07` study–condition structure, and `M-05` detected donor overlap (never forced to `limited` by `Q=conditional` or `M-05=not_assessed`).
+- **`J-03` L1–L6 catalogue status:** All six categories (`L1`–`L6`) are implemented deterministically and explicitly tagged `catalogue_validation_status: "pending_od4_supervisor_review"` until `OD-4` supervisor review closes (`I-02`).
+
+### 3. Independently Verified Test & Protection Evidence
+- **Focused Phase 2 tests (`pytest tests/unit/test_phase2_j01_j03.py tests/unit/test_engine_export.py tests/unit/test_engine_project.py tests/unit/test_cli_v1.py -v`):** **44 passed, 0 failed** (15.07s).
+- **Full pytest suite (`$env:PYTHONPATH="D:\BioNexus\src"`, `pytest -q -rs -p no:cacheprovider`):** **991 passed, 4 skipped, 0 failed** (62.61s). Skips remain the 4 expected Windows platform skips (`chmod 000` ×2, `WinError 1314` symlink ×2).
+- **End-to-end demo (`python -B scripts/run_demo.py`):** Exited `0`.
+- **M1 AC8 coverage gate (`python -B scripts/coverage_report.py`):** Exited `0` (`AC8 overall: PASS`).
+- **Protected T1.7, frozen `F01`–`F31`, baseline docs, and `rules_register.json`:** Zero modifications during Phase 2 (`git diff fb029c9..HEAD` untouched; protected T1.7 hashes match `metadata.py = 9F6315...`, `duplicates.py = C94E79...`, `test_metadata.py = 5A75D5...`, `test_duplicates.py = 8A3F2F...`).

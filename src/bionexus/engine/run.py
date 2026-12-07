@@ -11,7 +11,17 @@ import pandas as pd
 
 from ..provenance import sha256_file, _software_versions
 from .compat import all_pairs, plan_groups, samples_unlocked_by_pairs
-from .integrate import SPACE_VALUE, GroupError, group_space, integrate_group
+from .integrate import (
+    SPACE_VALUE,
+    GroupError,
+    assess_donor_overlap,
+    build_group_ledger_preview,
+    build_j03_limitations,
+    grade_j01,
+    group_space,
+    integrate_group,
+    study_condition_structure,
+)
 from .model import PinnedAnnotation, StudyUpload
 from .parse import ParseError, read_matrix
 from .spp import prepare_spp_study
@@ -82,16 +92,51 @@ def run_space_project(uploads: list[StudyUpload], annotation: PinnedAnnotation,
 
     group_results, group_failures = [], []
     eligible = []
+    pair_records_by_group: dict[str, list] = {}
     for group in plan["groups"]:
         try:
             group_space(list(group["studies"]), runs)
+            study_set = frozenset(group["studies"])
+            g_pair_recs = [
+                r
+                for k, pa in pairs.items()
+                if k <= study_set
+                for r in pa.records
+            ]
+            pair_records_by_group[group["group_id"]] = g_pair_recs
+            preview_ledger = build_group_ledger_preview(list(group["studies"]), runs)
+            g_struct = study_condition_structure(preview_ledger)
+            g_donor = assess_donor_overlap(preview_ledger)
+            group["j01_grades"] = grade_j01(
+                list(group["studies"]),
+                runs,
+                records=g_pair_recs,
+                passes_gate=True,
+                structure=g_struct,
+                donor_overlap=g_donor,
+            )
+            group["j03_limitations"] = build_j03_limitations(
+                list(group["studies"]),
+                runs,
+                records=g_pair_recs,
+                structure=g_struct,
+                donor_overlap=g_donor,
+                space=space,
+            )
             eligible.append(group)
         except GroupError as exc:       # e.g. an all-R1 group in SP-P (belongs to SP-C)
             group_failures.append({**group, "reason": str(exc)})
     for group in (eligible if integrate else []):
         try:
-            group_results.append(integrate_group(group, runs, offset,
-                                                 out_dir / "groups" / group["group_id"]))
+            group_results.append(
+                integrate_group(
+                    group,
+                    runs,
+                    offset,
+                    out_dir / "groups" / group["group_id"],
+                    pair_records=pair_records_by_group.get(group["group_id"], ()),
+                )
+            )
         except GroupError as exc:
             group_failures.append({**group, "reason": str(exc)})
 
@@ -116,7 +161,8 @@ def run_space_project(uploads: list[StudyUpload], annotation: PinnedAnnotation,
         "mode": "integrate" if integrate else "assess",
         "space": space, SPACE_VALUE[space][1]: offset,
         "planned_groups": [{"group_id": g["group_id"], "studies": g["studies"],
-                            "samples": g["samples"], "shared_genes": g["shared_genes"]}
+                            "samples": g["samples"], "shared_genes": g["shared_genes"],
+                            "j01_grades": g.get("j01_grades")}
                            for g in eligible],
         "studies_uploaded": len(uploads),
         "studies_admitted": sorted(s for s, r in runs.items() if r.status == "admitted"),
@@ -124,7 +170,8 @@ def run_space_project(uploads: list[StudyUpload], annotation: PinnedAnnotation,
         "groups": [{"group_id": g["group_id"], "role": g["role"], "studies": g["studies"],
                     "integrated_samples": g["integrated_samples"],
                     "shared_genes": g["shared_genes"], "validation_passed": g["validation_passed"],
-                    "matrix_sha256": g["matrix_sha256"]} for g in group_results],
+                    "matrix_sha256": g["matrix_sha256"],
+                    "j01_grades": g.get("j01_grades")} for g in group_results],
         "primary_group": group_results[0]["group_id"] if group_results else None,
         "pair_states": {"|".join(sorted(k)): pa.state.value for k, pa in pairs.items()},
         "exclusion_counts": pd.Series([e["level"] for e in exclusions]).value_counts().to_dict()
@@ -161,17 +208,27 @@ def _report(summary, runs, pairs, plan, groups, failures, questions) -> str:
              "## Outcome", ""]
     if groups:
         for g in groups:
+            g_j01 = g.get("j01_grades") or {}
+            j01_txt = (
+                f"; J-01 (T={g_j01.get('T')}, Q={g_j01.get('Q')}, J={g_j01.get('J')})"
+                if g_j01 else ""
+            )
             lines.append(f"- **{g['group_id']} ({g['role']})**: studies {', '.join(g['studies'])}; "
                          f"{g['integrated_samples']} samples × {g['shared_genes']} shared genes; "
                          f"tissue {', '.join(g['common_tissues'])}; V-01 "
                          f"{'passed' if g['validation_passed'] else 'FAILED'}; "
-                         f"matrix SHA-256 `{g['matrix_sha256']}`")
+                         f"matrix SHA-256 `{g['matrix_sha256']}`{j01_txt}")
     elif summary["mode"] == "assess":
         lines.append(f"- Assess mode: {len(summary['planned_groups'])} valid group(s) planned; "
                      "no matrix was built.")
         for g in summary["planned_groups"]:
+            g_j01 = g.get("j01_grades") or {}
+            j01_txt = (
+                f"; J-01 (T={g_j01.get('T')}, Q={g_j01.get('Q')}, J={g_j01.get('J')})"
+                if g_j01 else ""
+            )
             lines.append(f"  - {g['group_id']}: {', '.join(g['studies'])} "
-                         f"({g['samples']} samples × {g['shared_genes']} shared genes)")
+                         f"({g['samples']} samples × {g['shared_genes']} shared genes){j01_txt}")
     else:
         lines.append("- No valid group: no integrated matrix was produced.")
     for f in failures:
@@ -184,10 +241,14 @@ def _report(summary, runs, pairs, plan, groups, failures, questions) -> str:
                else r.representation)
         lines.append(f"| {s} | {rep} | {r.status} | {len(r.samples)} | "
                      f"{len(r.genes)} | {note} |")
-    lines += ["", "## Pairwise compatibility (J-04)", ""]
+    lines += ["", "## Pairwise compatibility (J-04 & J-01)", ""]
     for key, pa in pairs.items():
+        j01_txt = (
+            f" | J-01 (T={pa.j01_grades['T']}, Q={pa.j01_grades['Q']}, J={pa.j01_grades['J']})"
+            if pa.j01_grades else ""
+        )
         lines.append(f"- {' | '.join(sorted(key))}: **{pa.state.value}**"
-                     f"{'' if pa.passes_gate else ' — integration gate closed'}")
+                     f"{'' if pa.passes_gate else ' — integration gate closed'}{j01_txt}")
     if plan["ungrouped_studies"]:
         lines.append(f"- Admitted but in no valid group: {', '.join(plan['ungrouped_studies'])}")
     lines += ["", "## Exclusions", "",
@@ -203,4 +264,23 @@ def _report(summary, runs, pairs, plan, groups, failures, questions) -> str:
         if lim not in seen:
             seen.append(lim)
     lines += [f"- {lim}" for lim in seen]
+
+    j03_items: dict[tuple[str, str, str, str], dict] = {}
+    for g in (groups or plan.get("groups") or []):
+        for item in (g.get("j03_limitations") or {}).get("items", []):
+            k = (item["code"], item["rule_id"], item["status"], item["reason"])
+            j03_items[k] = item
+    for pa in pairs.values():
+        for item in (pa.j03_limitations or {}).get("items", []):
+            k = (item["code"], item["rule_id"], item["status"], item["reason"])
+            j03_items[k] = item
+    if j03_items:
+        lines += [
+            "",
+            "### Structured Material Limitations (J-03; catalogue validation status: pending_od4_supervisor_review)",
+            "",
+        ]
+        for k in sorted(j03_items):
+            item = j03_items[k]
+            lines.append(f"- [{item['code']}] ({item['rule_id']}, {item['status']}): {item['reason']}")
     return "\n".join(lines) + "\n"

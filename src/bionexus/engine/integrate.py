@@ -15,6 +15,7 @@ import pandas as pd
 
 from .. import rule_versions
 from ..provenance import sha256_file, _software_versions
+from ..records import Outcome
 from ..transforms import offset_sensitivity
 from ._num import close_column, column_total, log2_offset, sum_rows
 from .model import Exclusion, StudyRun
@@ -252,6 +253,300 @@ def assess_donor_overlap(ledger: list[dict]) -> dict:
     }
 
 
+J03_CATALOGUE: dict[str, str] = {
+    "L1": "Feature universe / gene-set incompleteness or excluded genes",
+    "L2": "Study-condition confounding",
+    "L3": "Donor overlap / non-independence across studies",
+    "L4": "Upstream methodological / pipeline differences",
+    "L5": "Metadata / tissue-evidence projection nuances",
+    "L6": "Uncorrected batch and development validation status",
+}
+
+
+def build_group_ledger_preview(studies: list[str], runs: dict[str, StudyRun]) -> list[dict]:
+    """Build lightweight common-tissue included sample ledger rows for M-07/M-05 inspection."""
+    if not studies:
+        return []
+    tissues = set.intersection(*(runs[s].tissues() for s in studies))
+    if not tissues:
+        return []
+    rows: list[dict] = []
+    for s in sorted(studies):
+        run = runs[s]
+        info = run.sample_info
+        if info is None:
+            continue
+        for smp in run.samples:
+            tissue = str(info.loc[smp, "tissue"])
+            if tissue not in tissues:
+                continue
+            rows.append({
+                "study": s,
+                "sample": smp,
+                "column": f"{s}:{smp}",
+                "tissue": tissue,
+                "condition": str(info.loc[smp, "condition"]),
+                "donor_id": str(info.loc[smp].get("donor_id", "")),
+                "status": "included",
+            })
+    return rows
+
+
+def grade_j01(
+    studies: list[str],
+    runs: dict[str, StudyRun],
+    *,
+    records: list | tuple = (),
+    passes_gate: bool,
+    structure: dict,
+    donor_overlap: dict,
+) -> dict:
+    """J-01: deterministic T / Q / J grading kept conceptually separate from J-04 state."""
+    studies = sorted(studies)
+    spaces = {runs[s].space for s in studies}
+    annotations = {runs[s].annotation.sha256 for s in studies}
+    reps = {runs[s].representation for s in studies}
+
+    tech_records = [r for r in records if r.rule_id in {"M-03", "J-01"} and r.check_id != "M-03.tissue_evidence"]
+    has_reclosure = any(
+        str(c.get("action", "")).startswith("reclosed")
+        for s in studies for c in runs[s].closure
+    )
+    has_n03 = any(bool(runs[s].n03_decisions) for s in studies)
+    has_n03_step3 = any(d.get("step") == 3 for s in studies for d in runs[s].n03_decisions)
+    has_r5_limit = any(
+        r.rule_id == "R-05" and r.outcome is Outcome.LIMITATION
+        for s in studies for r in runs[s].records
+    )
+
+    # T: Technical admissibility and structural compatibility
+    common_tissues = set.intersection(*(runs[s].tissues() for s in studies)) if studies else set()
+    if any(r.outcome is Outcome.BLOCKED for r in tech_records) or (
+        len(studies) >= 2 and not common_tissues
+        and not any(r.check_id == "M-03.common_tissue" and r.outcome is Outcome.NEED_FACT for r in tech_records)
+    ):
+        t_grade = "incompatible"
+        t_basis = "no common tissue across studies (M-03.common_tissue blocked)"
+    elif (
+        any(r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE} for r in tech_records)
+        or len(spaces) != 1
+        or len(annotations) != 1
+    ):
+        t_grade = "needs_review"
+        t_basis = "different spaces/annotations or unconfirmed tissue label mapping"
+    elif len(reps) > 1 or has_reclosure or has_n03:
+        reasons = []
+        if len(reps) > 1:
+            reasons.append(f"harmonized representations {', '.join(sorted(r or '' for r in reps))}")
+        if has_reclosure:
+            reasons.append("per-sample R-05 universe re-closure")
+        if has_n03:
+            reasons.append("N-03 many-to-one identifier resolution")
+        t_grade = "conditional"
+        t_basis = "technically admissible with deterministic preprocessing: " + "; ".join(reasons)
+    else:
+        t_grade = "compatible"
+        t_basis = "same space, pinned annotation, common tissue, and identical representation without conversion"
+
+    # Q: Quantitative and methodological comparability (J-02, R-05, tissue-evidence, mixed representations)
+    j02_records = [r for r in records if r.rule_id == "J-02"]
+    tissue_ev_records = [r for r in records if r.check_id == "M-03.tissue_evidence"]
+    j02_limitations = sorted({r.decision_basis for r in j02_records if r.outcome is Outcome.LIMITATION})
+    if any(r.outcome is Outcome.BLOCKED for r in j02_records):
+        q_grade = "incompatible"
+        q_basis = "blocked J-02 methodological comparability check"
+    elif any(r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE} for r in j02_records):
+        open_ids = sorted({r.check_id for r in j02_records if r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE}})
+        q_grade = "not_assessable"
+        q_basis = f"open J-02 evidence required: {', '.join(open_ids)}"
+    elif j02_limitations or tissue_ev_records or has_r5_limit or has_reclosure or len(reps) > 1 or has_n03_step3:
+        q_reasons = []
+        if j02_limitations:
+            q_reasons.append(f"J-02 documented differences ({len(j02_limitations)} factor(s))")
+        if tissue_ev_records:
+            q_reasons.append("approved tissue-evidence label map nuances")
+        if has_r5_limit or has_reclosure:
+            q_reasons.append("R-05 partial/re-closed quantification universe")
+        if len(reps) > 1:
+            q_reasons.append(f"mixed representations ({', '.join(sorted(r or '' for r in reps))})")
+        if has_n03_step3:
+            q_reasons.append("N-03 many-to-one sum aggregation")
+        q_grade = "conditional"
+        q_basis = "quantitative comparability conditioned on: " + "; ".join(q_reasons)
+    else:
+        q_grade = "high"
+        q_basis = "all J-02 methodological checks passed with complete universe and uniform representation"
+
+    # J: Joint statistical inference suitability (strictly independent of Q limitations)
+    m07_struct = structure["structure"]
+    m05_status = donor_overlap["status"]
+    if not passes_gate:
+        j_grade = "not_suitable"
+        j_basis = f"integration gate is closed; joint inference unsupported (donor overlap status: {m05_status})"
+    elif m07_struct == "complete":
+        j_grade = "not_suitable"
+        j_basis = f"M-07 study-condition structure is 'complete' (fully confounded with study); donor overlap status: {m05_status}"
+    elif m07_struct == "partial" or m05_status == "overlap_detected":
+        j_causes = []
+        if m07_struct == "partial":
+            j_causes.append("M-07 study-condition structure is 'partial'")
+        if m05_status == "overlap_detected":
+            j_causes.append(f"M-05 detected shared donor(s): {', '.join(sorted(donor_overlap['shared_donors']))}")
+        else:
+            j_causes.append(f"donor overlap status: {m05_status}")
+        j_grade = "limited"
+        j_basis = "; ".join(j_causes)
+    else:
+        j_grade = "suitable"
+        j_basis = (
+            f"integration gate open and M-07 structure is '{m07_struct}' "
+            f"(donor overlap status: '{m05_status}'; Q='{q_grade}' kept separate)"
+        )
+
+    return {
+        "rule_id": "J-01",
+        "rule_version": rule_versions.rule_version("J-01"),
+        "T": t_grade,
+        "Q": q_grade,
+        "J": j_grade,
+        "definitions": {
+            "T": "Technical admissibility and structural compatibility (space, pinned annotation, common tissue, preprocessing route).",
+            "Q": "Quantitative and methodological comparability (J-02 checklist, R-05 universe completeness, representation harmonization, tissue-evidence nuances).",
+            "J": "Joint statistical inference suitability (integration gate, M-07 study-condition confounding, M-05 detected donor overlap; conceptually separate from Q).",
+        },
+        "basis": {"T": t_basis, "Q": q_basis, "J": j_basis},
+        "evidence": {
+            "T": {
+                "spaces": sorted(spaces),
+                "annotation_sha256s": sorted(annotations),
+                "representations": sorted(r or "" for r in reps),
+                "common_tissues": sorted(common_tissues),
+                "has_reclosure": has_reclosure,
+                "has_n03": has_n03,
+            },
+            "Q": {
+                "j02_limitation_count": len(j02_limitations),
+                "tissue_evidence_limitation": bool(tissue_ev_records),
+                "r5_reclosure_or_limitation": bool(has_r5_limit or has_reclosure),
+                "mixed_representations": len(reps) > 1,
+                "n03_step3_sum": has_n03_step3,
+            },
+            "J": {
+                "passes_gate": passes_gate,
+                "m07_structure": m07_struct,
+                "donor_overlap_status": m05_status,
+                "shared_donors": donor_overlap["shared_donors"],
+            },
+        },
+    }
+
+
+def build_j03_limitations(
+    studies: list[str],
+    runs: dict[str, StudyRun],
+    *,
+    records: list | tuple = (),
+    structure: dict,
+    donor_overlap: dict,
+    space: str | None = None,
+    group_exclusions: list | tuple = (),
+) -> dict:
+    """J-03: provisional structured L1-L6 material limitations (catalogue pending OD-4 review)."""
+    studies = sorted(studies)
+    target_space = space or (runs[studies[0]].space if studies else "SP-T")
+    items: list[dict[str, str]] = []
+
+    def add(code: str, rule_id: str, reason: str, *, status: str = "applicable") -> None:
+        items.append({
+            "code": code,
+            "category": J03_CATALOGUE[code],
+            "rule_id": rule_id,
+            "status": status,
+            "reason": reason,
+        })
+
+    # L1: Feature universe / gene-set incompleteness or excluded genes
+    for s in studies:
+        for r in runs[s].records:
+            if r.rule_id == "R-05" and r.outcome is Outcome.LIMITATION:
+                add("L1", "R-05", f"{s}: {r.decision_basis}")
+        gene_excl = [e for e in runs[s].exclusions if e.level == "gene"]
+        if gene_excl:
+            add("L1", gene_excl[0].rule_id, f"{s}: {len(gene_excl)} gene-level exclusion(s) recorded")
+    group_gene_excl = [e for e in group_exclusions if getattr(e, "level", None) == "gene"]
+    if group_gene_excl:
+        add("L1", group_gene_excl[0].rule_id, f"{len(group_gene_excl)} group gene-level exclusion(s) recorded")
+
+    # L2: Study-condition confounding (M-07)
+    if structure["structure"] in {"partial", "complete"}:
+        add("L2", "M-07", f"M-07 study-condition structure is '{structure['structure']}'")
+
+    # L3: Donor overlap vs unassessed donor links (M-05; strictly distinguished)
+    if donor_overlap["status"] == "overlap_detected":
+        donors = ", ".join(sorted(donor_overlap["shared_donors"]))
+        add(
+            "L3",
+            "M-05",
+            f"shared donors detected across studies ({donors}); samples retained and annotated; J = limited",
+            status="detected_overlap",
+        )
+    elif donor_overlap["status"] == "not_assessed":
+        add(
+            "L3",
+            "M-05",
+            "donor overlap across studies could not be assessed (no shared study-qualified donor links across all studies); undetected overlap remains unknown",
+            status="not_assessed",
+        )
+
+    # L4: Upstream methodological / pipeline differences
+    for r in records:
+        if r.rule_id == "J-02" and r.outcome is Outcome.LIMITATION:
+            add("L4", "J-02", r.decision_basis)
+    reps = sorted({runs[s].representation or "" for s in studies})
+    if len(reps) > 1:
+        add("L4", "T-01" if target_space == "SP-P" else "T-02",
+            f"mixed source representations harmonized into {target_space}: {', '.join(reps)}")
+    if target_space == "SP-T":
+        add("L4", "T-02", "Cross-study TPM comparisons carry scale-only harmonization limits (Zhao et al. 2020)")
+    elif target_space == "SP-P":
+        add("L4", "T-01", "SP-P count proportions do not adjust for gene length or carry over TMM/DESeq2/UQ composition factors (D6)")
+
+    # L5: Metadata / tissue-evidence projection nuances
+    for r in records:
+        if r.check_id == "M-03.tissue_evidence":
+            for lim in r.limitations:
+                add("L5", "M-03", lim)
+    for s in studies:
+        if runs[s].upload is not None:
+            for lim in runs[s].upload.metadata_limitations:
+                add("L5", "M-03", f"{s}: {lim}")
+        cond_missing = sum(1 for r in runs[s].records if r.check_id == "M-03.condition")
+        if cond_missing:
+            add("L5", "M-03", f"{s}: {cond_missing} sample(s) integrated with missing optional condition (E-8)")
+
+    # L6: Uncorrected batch & development validation status
+    add("L6", "B-03/B-04", "Batch correction not applied: B-03/B-04 remain disabled until E-BATCH and Set B pass")
+    add("L6", "J-03", f"Validation status: E-UNIV, E-OFFSET ({target_space}), and Set B validation pending; no joint statistical inference run")
+
+    # Deterministic deduplication and sorting
+    seen: set[tuple[str, str, str, str]] = set()
+    unique: list[dict[str, str]] = []
+    for item in items:
+        key = (item["code"], item["rule_id"], item["status"], item["reason"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    unique.sort(key=lambda x: (x["code"], x["rule_id"], x["status"], x["reason"]))
+
+    return {
+        "rule_id": "J-03",
+        "rule_version": rule_versions.rule_version("J-03"),
+        "catalogue_validation_status": "pending_od4_supervisor_review",
+        "categories_defined": sorted(J03_CATALOGUE),
+        "items": unique,
+    }
+
+
 def validate_corrected_matrix(
     uncorrected: pd.DataFrame,
     corrected: pd.DataFrame | None,
@@ -325,7 +620,7 @@ def _write_tsv(rows: list[dict], path: Path, columns: list[str]) -> None:
 
 
 def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
-                    out_dir: Path) -> dict:
+                    out_dir: Path, *, pair_records: list | tuple = ()) -> dict:
     """Integrate one planned group, verify it (V-01), write artifacts, return a summary."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -396,6 +691,23 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
         )
     for s in studies:
         limitations.extend(runs[s].limitations)
+    j01_grades = grade_j01(
+        studies,
+        runs,
+        records=pair_records,
+        passes_gate=True,
+        structure=structure,
+        donor_overlap=donor_overlap,
+    )
+    j03_limitations = build_j03_limitations(
+        studies,
+        runs,
+        records=pair_records,
+        structure=structure,
+        donor_overlap=donor_overlap,
+        space=space,
+        group_exclusions=exclusions,
+    )
     outputs = sorted(p.name for p in out_dir.iterdir() if p.name != "manifest.json")
     manifest = {
         "group_id": group.get("group_id"), "role": group.get("role"), "space": space,
@@ -403,6 +715,8 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
         "studies": studies, "common_tissues": group.get("common_tissues"),
         "study_condition_structure": structure,
         "donor_overlap": donor_overlap,
+        "j01_grades": j01_grades,
+        "j03_limitations": j03_limitations,
         "integrated_samples": len(columns), "shared_genes": len(genes),
         "inputs": [{"study": s, "matrix": str(runs[s].upload.matrix_path),
                     "matrix_sha256": runs[s].matrix_sha256,
@@ -413,7 +727,7 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
         "annotation": runs[studies[0]].annotation.to_dict(),
         "rules": {r: rule_versions.rule_version(r) for r in
                   ("G-04", "M-01", "M-03", "M-05", "R-05", "R-06", "T-01", "T-02", "T-03", "N-01", "N-02",
-                   "N-03", "N-05", "J-01", "J-02", "J-04", "V-01", "V-02")},
+                   "N-03", "N-05", "J-01", "J-02", "J-03", "J-04", "V-01", "V-02")},
         "software_versions": _software_versions(),
         "limitations": limitations,
         "outputs": {name: sha256_file(out_dir / name) for name in outputs},
@@ -424,4 +738,6 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
             "validation_passed": passed, "output_dir": str(out_dir),
             "matrix_sha256": manifest["outputs"]["integrated_matrix.tsv"],
             "donor_overlap": donor_overlap,
+            "j01_grades": j01_grades,
+            "j03_limitations": j03_limitations,
             "group_exclusions": [e.to_dict() for e in exclusions], "limitations": limitations}
