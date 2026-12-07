@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -70,6 +72,8 @@ def test_web_ui_demo_all_four_outcomes_assess_integrate_verify_and_export(web_ur
     intake_doc = json.loads(intake_bytes)
     assert intake_doc["study_id"] == "S1"
     assert intake_doc["record_count"] > 0
+    assert isinstance(intake_doc["records"], list)
+    assert len(intake_doc["records"]) == intake_doc["record_count"]
 
     # Assess compatibility only (no matrix built)
     status, assess_bytes = _req(
@@ -376,3 +380,61 @@ def test_web_ui_prevents_synthetic_misclassification_bypass(web_url):
     )
     assert status == 403
     assert json.loads(mix_bytes)["code"] == "DATA_CLASS_MISCLASSIFICATION"
+
+
+def test_web_ui_reopen_and_verify_exported_bundle(web_url, tmp_path):
+    _, html_bytes = _req(f"{web_url}/")
+    html_text = html_bytes.decode("utf-8")
+    assert "verifyUploadedBundle" in html_text
+    assert "Inspect scientific findings" in html_text
+    assert "Decision Basis" in html_text
+
+    status, s_bytes = _req(f"{web_url}/api/sessions", method="POST", body={})
+    assert status == 201
+    sid = json.loads(s_bytes)["session_id"]
+    status, _ = _req(f"{web_url}/api/sessions/{sid}/load-demo", method="POST", body={})
+    assert status == 200
+    status, run_bytes = _req(
+        f"{web_url}/api/sessions/{sid}/run",
+        method="POST",
+        body={"mode": "integrate", "space": "SP-T", "data_class": "synthetic"},
+    )
+    assert status == 200
+    rid = json.loads(run_bytes)["run_id"]
+    status, exp_bytes = _req(f"{web_url}/api/sessions/{sid}/runs/{rid}/export", method="POST", body={})
+    assert status == 200
+    status, zip_bytes = _req(f"{web_url}{json.loads(exp_bytes)['download_url']}")
+    assert status == 200
+
+    # Valid exported bundle reopens cleanly
+    status, v_bytes = _req(
+        f"{web_url}/api/verify-bundle",
+        method="POST",
+        body={"filename": "exported.zip", "content_base64": base64.b64encode(zip_bytes).decode("ascii")},
+    )
+    assert status == 200
+    v_doc = json.loads(v_bytes)
+    assert v_doc["verification"]["passed"] is True
+    assert v_doc["verification"]["problems"] == []
+    assert v_doc["report_html_available"] is True
+    assert len(v_doc["run_summary"]["groups"]) >= 1
+
+    # Tampered member is caught when reopened through POST /api/verify-bundle
+    good_zip = tmp_path / "good.zip"
+    bad_zip = tmp_path / "bad.zip"
+    good_zip.write_bytes(zip_bytes)
+    with zipfile.ZipFile(good_zip, "r") as src, zipfile.ZipFile(bad_zip, "w") as dst:
+        for item in src.infolist():
+            data = src.read(item.filename)
+            if item.filename == "report.html":
+                data += b"tampered"
+            dst.writestr(item, data)
+    status, bad_bytes = _req(
+        f"{web_url}/api/verify-bundle",
+        method="POST",
+        body={"filename": "bad.zip", "content_base64": base64.b64encode(bad_zip.read_bytes()).decode("ascii")},
+    )
+    assert status == 200
+    bad_doc = json.loads(bad_bytes)
+    assert bad_doc["verification"]["passed"] is False
+    assert any("report.html" in p for p in bad_doc["verification"]["problems"])

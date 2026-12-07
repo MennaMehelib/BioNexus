@@ -622,3 +622,17 @@ This milestone closes formal review and J-02 claim handoff for these two A3 prop
 - **Full pytest suite (`$env:PYTHONPATH="D:\BioNexus\src"`, `pytest -q -rs -p no:cacheprovider`):** **967 passed, 4 skipped, 0 failed** (60.59s). The 4 skips remain the exact Windows platform skips (`chmod 000` ×2, `WinError 1314` symlink ×2).
 - **Dual reproducibility demo (`scripts/run_demo.py` into `demo_c` & `demo_d`):** Both exited `0`; both produced identical `G1/integrated_matrix.tsv` SHA-256 `47EE79D228492399EA8E3BFA2969C3BCF2D020C45C5527CA353F5D42EF00BD78`.
 - **M1 AC8 coverage gate (`scripts/coverage_report.py`):** Exited `0` (`AC8 overall: PASS`).
+
+
+## 2026-12-07 | Product Readiness Verification & UX Fixes
+
+### 1. Real-User Usability Defects Found & Fixed
+- **Web UI `run_study_intake` records format bug (`src/bionexus/web.py`):** `run_study_intake` previously returned the full `records.json` wrapper dict instead of `records_doc.get("records", [])`. Fixed to return the records list directly and added a full per-check M1 intake table (`Check ID`, `Rule`, `Outcome`, `Decision Basis`, `Limitations`) in `_HTML_PAGE` plus a list assertion in `tests/integration/test_web_ui.py`.
+- **Reopen & Verify Exported Bundle workflow in Web UI (`src/bionexus/web.py`):** Added `verify_uploaded_bundle` + `POST /api/verify-bundle` and UI Card 6 (`Reopen & Verify Exported Bundle (.zip)`), enabling users to upload a previously exported `.zip` bundle, verify all SHA-256 member hashes, inspect tamper errors, and view the embedded `run_manifest.json` summary.
+- **Usability polish (`src/bionexus/web.py`):** Added `try/catch` error surfacing in `newSession()`/`loadDemo()`/`uploadSelected()`, `onRoleChange()` field disabling for annotation uploads, explicit `V-01 PASS`/`V-01 FAIL` badges, and expandable `<details>` scientific findings per study pair.
+- **Fresh-Machine Quick Start (`README.md`):** Added copy-paste Windows PowerShell and Linux/macOS bash setup/launch commands.
+
+### 2. Clean-Environment End-to-End Verification Evidence
+- **Clean wheel installation (no `PYTHONPATH`):** Created fresh venv (`python -m venv --system-site-packages` with offline `pandas`/`numpy` available, no `PYTHONPATH`), installed `bionexus-0.1.0` via `pip install --no-build-isolation --no-deps D:\BioNexus` (exit `0`), verified `bionexus.exe --help` and `bionexus.rule_versions.rule_version("J-02") == "0.2"`.
+- **Live 9-workflow server & CLI test (executed from `$env:TEMP` with `PYTHONPATH` unset):** Launched `bionexus.exe ui --no-open`, verified `GET /`, uploaded matrix/metadata/annotation, ran M1 `intake` (9 records returned), verified HTTP `403` refusal for un-authorized upload integration, loaded demo and ran `assess` (all 4 compatibility outcomes + ranked questions + exclusions), ran `integrate` (`V-01 passed = true`), fetched HTML report, exported & downloaded `.zip`, verified via `POST /api/verify-bundle` (16 members checked), and verified via CLI `bionexus.exe verify-bundle` (exit `0`).
+- **Full pytest suite (`$env:PYTHONPATH="D:\BioNexus\src"`, `pytest -q -rs -p no:cacheprovider`):** **968 passed, 4 skipped, 0 failed** (63.30s).

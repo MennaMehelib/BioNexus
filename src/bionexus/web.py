@@ -17,6 +17,7 @@ import threading
 import urllib.parse
 import uuid
 import webbrowser
+import zipfile
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -487,7 +488,7 @@ class BioNexusWebService:
                 "refusal_reason": res.refusal_reason,
                 "record_count": len(res.records),
                 "out_dir": str(out_dir),
-                "records": records_doc,
+                "records": records_doc.get("records", []),
                 "provenance": prov_doc,
             }
             state["intake_runs"].append({
@@ -752,6 +753,40 @@ class BioNexusWebService:
                 raise BioNexusWebError("bundle failed verification", 409, "BUNDLE_VERIFY_FAILED")
             return f"bionexus_{rid}_bundle.zip", bundle_path.read_bytes()
 
+    def verify_uploaded_bundle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Verify a user-selected exported .zip bundle and inspect its embedded run summary."""
+        filename = _validate_safe_filename(str(payload.get("filename") or "bundle.zip"))
+        b64 = payload.get("content_base64")
+        if not isinstance(b64, str) or not b64.strip():
+            raise BioNexusWebError("content_base64 is required to verify a bundle", 400, "MISSING_CONTENT")
+        try:
+            raw_bytes = base64.b64decode(b64, validate=True)
+        except Exception as exc:
+            raise BioNexusWebError(f"invalid content_base64: {exc}", 400, "INVALID_BASE64") from None
+        if len(raw_bytes) > 50 * 1024 * 1024:
+            raise BioNexusWebError("bundle exceeds 50 MiB upload limit", 413, "PAYLOAD_TOO_LARGE")
+
+        bundle_sha = hashlib.sha256(raw_bytes).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="bionexus_verify_") as tmp_dir:
+            tmp_zip = Path(tmp_dir) / filename
+            tmp_zip.write_bytes(raw_bytes)
+            ver = verify_bundle(tmp_zip)
+            run_summary = None
+            report_html_available = False
+            if ver.get("passed"):
+                with zipfile.ZipFile(tmp_zip, "r") as zf:
+                    if "run_manifest.json" in zf.namelist():
+                        rm = json.loads(zf.read("run_manifest.json").decode("utf-8"))
+                        run_summary = rm.get("summary")
+                    report_html_available = "report.html" in zf.namelist()
+            return {
+                "filename": filename,
+                "bundle_sha256": bundle_sha,
+                "verification": ver,
+                "run_summary": run_summary,
+                "report_html_available": report_html_available,
+            }
+
 
 _HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -839,7 +874,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <div class="inline-fields" style="margin-top:10px;">
         <div>
           <label for="upRole">File Role</label>
-          <select id="upRole">
+          <select id="upRole" onchange="onRoleChange()">
             <option value="matrix">Expression Matrix (.tsv/.csv/.gz)</option>
             <option value="metadata">Sample Metadata (.tsv/.csv)</option>
             <option value="annotation">Pinned Gene Annotation (.tsv)</option>
@@ -945,6 +980,22 @@ _HTML_PAGE = r"""<!DOCTYPE html>
     <h3>Text Summary (report.md)</h3>
     <pre id="reportPre"></pre>
   </div>
+
+  <div class="card">
+    <h2>6. Reopen &amp; Verify Exported Bundle (.zip)</h2>
+    <p class="muted">Select any previously exported BioNexus <code>.zip</code> bundle to re-check
+       every SHA-256 member hash against <code>bundle_manifest.json</code> and inspect the verified run summary.</p>
+    <div class="inline-fields">
+      <div>
+        <label for="verifyZipFile">Choose Exported Bundle (.zip)</label>
+        <input id="verifyZipFile" type="file" accept=".zip">
+      </div>
+    </div>
+    <div class="btns">
+      <button class="sec" onclick="verifyUploadedBundle()">Verify Exported Bundle</button>
+    </div>
+    <div id="verifyBundleResult" style="margin-top:10px;"></div>
+  </div>
 </div>
 
 <script>
@@ -986,51 +1037,75 @@ async function api(url, opts = {}) {
 }
 
 async function newSession() {
-  const s = await api('/api/sessions', { method: 'POST', body: '{}' });
-  sessionId = s.session_id;
-  currentRunId = null;
-  document.getElementById('resultsCard').style.display = 'none';
-  document.getElementById('intakeCard').style.display = 'none';
-  document.getElementById('btnVerifyRun').disabled = true;
-  document.getElementById('btnExportZip').disabled = true;
-  document.getElementById('btnHtmlReport').style.display = 'none';
-  document.getElementById('btnDownloadZip').style.display = 'none';
-  renderSession(s);
-  setStatus('Created fresh workspace session ' + sessionId, 'info');
+  try {
+    const s = await api('/api/sessions', { method: 'POST', body: '{}' });
+    sessionId = s.session_id;
+    currentRunId = null;
+    document.getElementById('resultsCard').style.display = 'none';
+    document.getElementById('intakeCard').style.display = 'none';
+    document.getElementById('btnVerifyRun').disabled = true;
+    document.getElementById('btnExportZip').disabled = true;
+    document.getElementById('btnHtmlReport').style.display = 'none';
+    document.getElementById('btnDownloadZip').style.display = 'none';
+    document.getElementById('runDataClass').value = 'synthetic';
+    toggleOwnerAuth();
+    renderSession(s);
+    setStatus('Created fresh workspace session ' + sessionId, 'info');
+  } catch (e) { setStatus(e.message, 'err'); }
+}
+
+function onRoleChange() {
+  const isAnn = document.getElementById('upRole').value === 'annotation';
+  document.getElementById('upStudy').disabled = isAnn;
+  document.getElementById('upRep').disabled = isAnn;
+  document.getElementById('upNs').disabled = isAnn;
 }
 
 async function loadDemo() {
-  if (!sessionId) await newSession();
-  setStatus('Generating reproducible synthetic demo datasets...', 'info');
-  const s = await api(`/api/sessions/${sessionId}/load-demo`, { method: 'POST', body: '{}' });
-  renderSession(s);
-  setStatus('Synthetic demo loaded (' + s.studies.length + ' studies). Run Intake or Compatibility Assessment next.', 'ok');
+  try {
+    if (!sessionId) await newSession();
+    setStatus('Generating reproducible synthetic demo datasets...', 'info');
+    const s = await api(`/api/sessions/${sessionId}/load-demo`, { method: 'POST', body: '{}' });
+    const hasUploads = (s.annotation && s.annotation.origin !== 'server_synthetic_demo')
+      || (s.studies || []).some(st => st.origin !== 'server_synthetic_demo');
+    if (!hasUploads) {
+      document.getElementById('runDataClass').value = 'synthetic';
+      toggleOwnerAuth();
+    }
+    renderSession(s);
+    setStatus('Synthetic demo loaded (' + s.studies.length + ' studies). Run Intake or Compatibility Assessment next.', 'ok');
+  } catch (e) { setStatus(e.message, 'err'); }
 }
 
 async function uploadSelected() {
-  if (!sessionId) await newSession();
-  const fileEl = document.getElementById('upFile');
-  if (!fileEl.files.length) return setStatus('Select a file first.', 'err');
-  const file = fileEl.files[0];
-  const role = document.getElementById('upRole').value;
-  const studyId = document.getElementById('upStudy').value.trim();
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const b64 = btoa(bin);
-  const res = await api(`/api/sessions/${sessionId}/upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      role, filename: file.name, content_base64: b64, study_id: studyId,
-      representation: document.getElementById('upRep').value,
-      id_namespace: document.getElementById('upNs').value
-    })
-  });
-  const s = await api(`/api/sessions/${sessionId}`);
-  renderSession(s);
-  setStatus(`Uploaded ${file.name} (${role}), SHA-256: ${res.sha256.slice(0, 16)}...`, 'ok');
+  try {
+    if (!sessionId) await newSession();
+    const fileEl = document.getElementById('upFile');
+    if (!fileEl.files.length) return setStatus('Select a file first.', 'err');
+    const file = fileEl.files[0];
+    const role = document.getElementById('upRole').value;
+    const studyId = document.getElementById('upStudy').value.trim();
+    if (role !== 'annotation' && !studyId) {
+      return setStatus('Enter a Study ID before uploading a matrix, metadata, or decisions file.', 'err');
+    }
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const b64 = btoa(bin);
+    const res = await api(`/api/sessions/${sessionId}/upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        role, filename: file.name, content_base64: b64, study_id: studyId,
+        representation: document.getElementById('upRep').value,
+        id_namespace: document.getElementById('upNs').value
+      })
+    });
+    const s = await api(`/api/sessions/${sessionId}`);
+    renderSession(s);
+    setStatus(`Uploaded ${file.name} (${role}), SHA-256: ${res.sha256.slice(0, 16)}...`, 'ok');
+  } catch (e) { setStatus(e.message, 'err'); }
 }
 
 function renderSession(s) {
@@ -1072,9 +1147,14 @@ async function runIntake(studyId) {
       body: JSON.stringify({ study_id: studyId })
     });
     document.getElementById('intakeCard').style.display = 'block';
-    document.getElementById('intakeSummary').innerHTML =
-      `<p>Study <code>${esc(res.study_id)}</code>: ${badge(res.state)} (${esc(res.record_count)} assessment records)` +
+    let ih = `<p>Study <code>${esc(res.study_id)}</code>: ${badge(res.state)} (${esc(res.record_count)} assessment records)` +
       (res.refusal_reason ? ` &mdash; <strong>${esc(res.refusal_reason)}</strong>` : '') + '</p>';
+    ih += '<table><thead><tr><th>Check ID</th><th>Rule</th><th>Outcome</th><th>Decision Basis</th><th>Limitations</th></tr></thead><tbody>';
+    for (const r of (res.records || [])) {
+      ih += `<tr><td><code>${esc(r.check_id)}</code></td><td>${esc(r.rule_id)}</td><td>${badge(r.outcome)}</td><td>${esc(r.decision_basis)}</td><td>${esc((r.limitations || []).join('; '))}</td></tr>`;
+    }
+    ih += '</tbody></table>';
+    document.getElementById('intakeSummary').innerHTML = ih;
     setStatus(`Intake completed for ${studyId}: ${res.state}`, 'ok');
   } catch (e) {
     setStatus(e.message, 'err');
@@ -1130,18 +1210,25 @@ function renderRunResults(res) {
   }
   document.getElementById('admitTable').innerHTML = ah + '</tbody></table>';
 
-  let ph = '<table><thead><tr><th>Pair</th><th>Compatibility State</th><th>Gate</th><th>Summary</th></tr></thead><tbody>';
+  let ph = '<table><thead><tr><th>Pair</th><th>Compatibility State</th><th>Gate</th><th>Evidence &amp; Reasons</th></tr></thead><tbody>';
   for (const p of res.compatibility) {
-    const bad = (p.records || []).filter(r => r.outcome !== 'pass').map(r => `${r.check_id} (${r.outcome})`).slice(0, 4).join(', ');
-    ph += `<tr><td><code>${esc(p.pair.join(' | '))}</code></td><td>${badge(p.state)}</td><td>${p.passes_integration_gate ? 'Open' : 'Closed'}</td><td>${esc(bad || 'All checks passed')}</td></tr>`;
+    const nonPass = (p.records || []).filter(r => r.outcome !== 'pass');
+    const summaryText = nonPass.map(r => `${r.check_id} [${r.outcome}]: ${r.decision_basis}`).slice(0, 3).join('; ') || 'All checks passed';
+    const detailRows = (p.records || []).filter(r => r.outcome !== 'pass' || (r.limitations || []).length)
+      .map(r => `<li><code>${esc(r.check_id)}</code> (${esc(r.outcome)}): ${esc(r.decision_basis)}${(r.limitations || []).length ? ' &mdash; <em>' + esc(r.limitations.join('; ')) + '</em>' : ''}</li>`).join('');
+    const detailsHtml = detailRows ? `<details><summary>Inspect scientific findings</summary><ul>${detailRows}</ul></details>` : '';
+    ph += `<tr><td><code>${esc(p.pair.join(' | '))}</code></td><td>${badge(p.state)}</td><td>${p.passes_integration_gate ? 'Open' : 'Closed'}</td><td>${esc(summaryText)}${detailsHtml}</td></tr>`;
   }
   document.getElementById('pairTable').innerHTML = ph + '</tbody></table>';
 
   const integById = Object.fromEntries((res.groups.integrated || []).map(g => [g.group_id, g]));
-  let gh = '<table><thead><tr><th>Group</th><th>Studies</th><th>Tissues</th><th>Samples</th><th>Genes</th><th>V-01</th></tr></thead><tbody>';
+  let gh = '<table><thead><tr><th>Group</th><th>Studies</th><th>Tissues</th><th>Samples</th><th>Genes</th><th>V-01 Validation</th></tr></thead><tbody>';
   for (const g of (res.groups.groups || [])) {
     const ig = integById[g.group_id];
-    gh += `<tr><td><code>${esc(g.group_id)}</code></td><td>${esc(g.studies.join(', '))}</td><td>${esc((g.common_tissues || []).join(', '))}</td><td>${esc(ig ? ig.integrated_samples : g.samples)}</td><td>${esc(ig ? ig.shared_genes : g.shared_genes)}</td><td>${ig ? (ig.validation_passed ? badge('compatible') : badge('incompatible')) : 'Assess only'}</td></tr>`;
+    const v01Badge = ig
+      ? `<span class="badge ${ig.validation_passed ? 'b-ok' : 'b-bad'}">${ig.validation_passed ? 'V-01 PASS' : 'V-01 FAIL'}</span>`
+      : 'Assess only';
+    gh += `<tr><td><code>${esc(g.group_id)}</code></td><td>${esc(g.studies.join(', '))}</td><td>${esc((g.common_tissues || []).join(', '))}</td><td>${esc(ig ? ig.integrated_samples : g.samples)}</td><td>${esc(ig ? ig.shared_genes : g.shared_genes)}</td><td>${v01Badge}</td></tr>`;
   }
   document.getElementById('groupTable').innerHTML = (res.groups.groups || []).length ? (gh + '</tbody></table>') : '<p class="muted">No compatible integration groups formed.</p>';
 
@@ -1184,7 +1271,41 @@ async function exportBundle() {
   } catch (e) { setStatus(e.message, 'err'); }
 }
 
-newSession().catch(e => setStatus(e.message, 'err'));
+async function verifyUploadedBundle() {
+  try {
+    const fileEl = document.getElementById('verifyZipFile');
+    if (!fileEl.files.length) return setStatus('Select a .zip export bundle first.', 'err');
+    const file = fileEl.files[0];
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    const res = await api('/api/verify-bundle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, content_base64: btoa(bin) })
+    });
+    const v = res.verification;
+    const cls = v.passed ? 'b-ok' : 'b-bad';
+    let html = `<p><span class="badge ${cls}">${v.passed ? 'BUNDLE PASS' : 'BUNDLE FAIL'}</span> ` +
+      `<code>${esc(res.filename)}</code> &middot; Checked ${esc(v.members_checked)} members &middot; ` +
+      `SHA-256: <code>${esc(res.bundle_sha256)}</code></p>`;
+    if (v.problems && v.problems.length) {
+      html += '<ul>' + v.problems.map(p => `<li>${esc(p)}</li>`).join('') + '</ul>';
+    }
+    if (res.run_summary) {
+      const s = res.run_summary;
+      html += `<p class="muted">Reopened Run Summary: Mode <strong>${esc(s.mode)}</strong> &middot; ` +
+        `Space <strong>${esc(s.space)}</strong> &middot; Admitted: ${esc((s.studies_admitted || []).join(', '))} &middot; ` +
+        `Excluded: ${esc((s.studies_excluded || []).join(', ') || 'none')} &middot; ` +
+        `Integrated groups: ${esc((s.groups || []).length)}</p>`;
+    }
+    document.getElementById('verifyBundleResult').innerHTML = html;
+    setStatus('Bundle verification ' + (v.passed ? 'PASSED' : 'FAILED'), v.passed ? 'ok' : 'err');
+  } catch (e) { setStatus(e.message, 'err'); }
+}
+
+newSession();
 </script>
 </body>
 </html>
@@ -1275,6 +1396,10 @@ def _make_handler(service: BioNexusWebService):
                 if path == "/api/sessions":
                     _ = self._read_json()
                     self._send_json(HTTPStatus.CREATED, service.create_session())
+                    return
+                if path == "/api/verify-bundle":
+                    payload = self._read_json()
+                    self._send_json(HTTPStatus.OK, service.verify_uploaded_bundle(payload))
                     return
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 4 and parts[:2] == ["api", "sessions"]:

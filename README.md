@@ -33,17 +33,35 @@ BioNexus V1 evaluates whether heterogeneous bulk RNA-seq gene-level datasets and
 
 ---
 
-## Requirements & Installation
+## Fresh-Machine Quick Start & Installation
 
 - **Python:** `>= 3.10`
 - **Core Runtime Dependencies:** `pandas`, `numpy` (Web UI, export, bundle verification, and HTML reporting use only Python standard library modules)
 - **Test Dependency:** `pytest`
 
-Install in editable mode from the repository root:
-
-```bash
-pip install -e .[test]
+### Launch on a Fresh Machine (Windows PowerShell)
+```powershell
+git clone https://github.com/MennaMehelib/BioNexus.git
+cd BioNexus
+git checkout implementation/m1-intake
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install .
+bionexus ui
 ```
+
+### Launch on a Fresh Machine (Linux / macOS bash)
+```bash
+git clone https://github.com/MennaMehelib/BioNexus.git
+cd BioNexus
+git checkout implementation/m1-intake
+python3 -m venv .venv
+source .venv/bin/activate
+pip install .
+bionexus ui
+```
+
+*(Note: in offline environments where `pandas` and `numpy` are already present in the base environment, create the venv with `--system-site-packages` and install with `pip install --no-build-isolation --no-deps .`. For development with `pytest`, install with `pip install -e .[test]`.)*
 
 Or run directly from source without installation by adding `src` to `PYTHONPATH`:
 
@@ -120,10 +138,11 @@ Pass `--no-open` to avoid opening a browser automatically, or `--workspace <dir>
 ## Web UI Workflow (`src/bionexus/web.py`)
 
 The local Web UI uses Python's `ThreadingHTTPServer` and invokes the real BioNexus backend directly:
-1. **Load Reproducible Synthetic Demo** or **Upload Files** (expression matrix, sample metadata, pinned gene annotation, approved metadata decisions JSON) with immutable per-upload storage and SHA-256 pinning.
-2. **Run Intake (M1)** per study to inspect scope, orientation, metadata matching, representation evidence, and duplicate detection.
-3. **Assess Compatibility (`assess`)** or **Run Permitted Integration (`integrate`)** in `SP-T` or `SP-P`, displaying KPIs, study admission/exclusion tables, color-coded pairwise compatibility states (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`), V-01 validation status, ranked unlock questions, and exclusions.
+1. **Load Reproducible Synthetic Demo** or **Upload Files** (expression matrix, sample metadata, pinned gene annotation, approved metadata decisions JSON) with immutable per-upload storage and SHA-256 pinning. When uploading an annotation, Study ID / Representation / Namespace inputs are automatically disabled; for study matrices/metadata/decisions, a non-empty Study ID is required.
+2. **Run Intake (M1)** per study to inspect a per-check validation table (`Check ID`, `Rule`, `Outcome`, `Decision Basis`, `Limitations`).
+3. **Assess Compatibility (`assess`)** or **Run Permitted Integration (`integrate`)** in `SP-T` or `SP-P`, displaying KPIs, study admission/exclusion tables, color-coded pairwise compatibility states (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`) with expandable scientific findings, `V-01 PASS`/`FAIL` validation status, ranked unlock questions, and exclusions.
 4. **Verify Run**, open the standalone **HTML Report**, and **Export & Download Verified ZIP Bundle**.
+5. **Reopen & Verify Exported Bundle (.zip)** in Section 6 of the Web UI (or run `bionexus verify-bundle <bundle.zip>` from the CLI) to re-verify all member SHA-256 hashes against `bundle_manifest.json` and view the reopened run summary.
 
 ---
 
