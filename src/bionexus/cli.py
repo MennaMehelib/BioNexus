@@ -459,11 +459,40 @@ def main(argv: list[str] | None = None) -> int:
     )
     intake_p.add_argument("--out", required=True, help="Output directory")
 
+    from .engine import cli_commands as engine_commands
+
+    engine_actions = engine_commands.COMMANDS
+    engine_commands.register(sub, commands=engine_actions)
+
+    ui_p = sub.add_parser("ui", help="Start the local BioNexus V1 interactive Web UI")
+    ui_p.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    ui_p.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    ui_p.add_argument("--workspace", default=None, help="Directory for Web UI session artifacts")
+    ui_p.add_argument("--no-open", action="store_true", help="Do not automatically open the browser")
+
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         code = exc.code
         return code if isinstance(code, int) else 1
+
+    if args.command in engine_actions:
+        return engine_commands.dispatch(args)
+
+    if args.command == "ui":
+        from .web import serve
+
+        try:
+            serve(
+                host=args.host,
+                port=args.port,
+                workspace_dir=Path(args.workspace) if args.workspace else None,
+                open_browser=not args.no_open,
+            )
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     try:
         declared = _parse_declared_pairs(args.declared)

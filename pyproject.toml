@@ -12,9 +12,12 @@ dependencies = ["pandas", "numpy"]
 [project.optional-dependencies]
 test = ["pytest"]
 
+[project.scripts]
+bionexus = "bionexus.cli:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["bionexus"]
+packages = ["bionexus", "bionexus.engine"]
 
 [tool.setuptools.package-data]
 bionexus = ["rules_register.json"]
