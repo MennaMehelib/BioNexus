@@ -22,7 +22,10 @@ def test_register_counts_and_uniqueness():
     data = json.loads(path.read_text(encoding="utf-8"))
     ids = [r["id"] for r in data]
     assert len(ids) == 45 == len(set(ids))
-    assert all(r["version"] == "0.1" for r in data)
+    overrides = {"J-02": "0.2", "N-03": "0.2"}
+    assert {r["id"]: r["version"] for r in data} == {
+        rid: overrides.get(rid, "0.1") for rid in ids
+    }
     assert Counter(r["status"] for r in data) == Counter(
         {
             "ACCEPT_M1": 25,
