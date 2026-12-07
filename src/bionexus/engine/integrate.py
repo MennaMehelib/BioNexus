@@ -101,6 +101,8 @@ def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
                            "condition": info.loc[smp, "condition"],
                            "tissue_original": info.loc[smp].get("tissue_original", ""),
                            "condition_original": info.loc[smp].get("condition_original", ""),
+                           "donor_id": str(info.loc[smp].get("donor_id", "")),
+                           "shared_donor": False,
                            "status": "included" if included else "excluded",
                            "reason": "" if included else
                            "tissue not shared by every study in this group"})
@@ -200,6 +202,124 @@ def study_condition_structure(ledger: list[dict]) -> dict:
                                              if r["status"] == "included" and not r["condition"])}
 
 
+def assess_donor_overlap(ledger: list[dict]) -> dict:
+    """M-05: exact study-qualified donor ID overlap across studies (all samples kept)."""
+    included = [row for row in ledger if row.get("status") == "included"]
+    studies_all = sorted({row["study"] for row in included})
+    by_donor_studies: dict[str, set[str]] = {}
+    by_donor_samples: dict[str, list[str]] = {}
+    studies_with_ids: set[str] = set()
+    for row in included:
+        donor_id = row.get("donor_id") or ""
+        if donor_id:
+            studies_with_ids.add(row["study"])
+            by_donor_studies.setdefault(donor_id, set()).add(row["study"])
+            by_donor_samples.setdefault(donor_id, []).append(row["column"])
+
+    shared_donors = {
+        donor_id: sorted(study_set)
+        for donor_id, study_set in sorted(by_donor_studies.items())
+        if len(study_set) >= 2
+    }
+    shared_donor_samples = {
+        donor_id: sorted(by_donor_samples[donor_id])
+        for donor_id in shared_donors
+    }
+    for row in ledger:
+        donor_id = row.get("donor_id") or ""
+        row["shared_donor"] = bool(row.get("status") == "included" and donor_id in shared_donors)
+
+    studies_without_ids = sorted(set(studies_all) - studies_with_ids)
+    if shared_donors:
+        status = "overlap_detected"
+        joint_inference = "limited"
+    elif len(studies_with_ids) >= 2 and not studies_without_ids:
+        status = "no_overlap_detected"
+        joint_inference = "no_exact_overlap_detected"
+    else:
+        status = "not_assessed"
+        joint_inference = "unknown_donor_overlap"
+
+    return {
+        "rule_id": "M-05",
+        "rule_version": rule_versions.rule_version("M-05"),
+        "status": status,
+        "shared_donors": shared_donors,
+        "shared_donor_samples": shared_donor_samples,
+        "studies_with_donor_ids": sorted(studies_with_ids),
+        "studies_without_donor_ids": studies_without_ids,
+        "joint_inference": joint_inference,
+    }
+
+
+def validate_corrected_matrix(
+    uncorrected: pd.DataFrame,
+    corrected: pd.DataFrame | None,
+    *,
+    space: str,
+    method: str = "unspecified",
+) -> dict:
+    """B-05 independent structural post-check validator (does not execute batch correction)."""
+    if space not in {"SP-C", "SP-P", "SP-T"}:
+        raise ValueError(f"space must be 'SP-C', 'SP-P', or 'SP-T', got {space!r}")
+    if not isinstance(uncorrected, pd.DataFrame):
+        raise ValueError("uncorrected must be a pandas DataFrame")
+
+    if not isinstance(corrected, pd.DataFrame):
+        checks: dict[str, bool | str] = {
+            "corrected_provided": False,
+            "dimensions_match": False,
+            "row_labels_match": False,
+            "column_labels_match": False,
+            "all_finite": False,
+            "non_negative_integers": False if space == "SP-C" else "not_applicable",
+        }
+    else:
+        dims_ok = corrected.shape == uncorrected.shape
+        rows_ok = list(corrected.index) == list(uncorrected.index)
+        cols_ok = list(corrected.columns) == list(uncorrected.columns)
+        try:
+            vals = corrected.to_numpy(dtype=np.float64)
+            finite_ok = bool(np.isfinite(vals).all())
+        except (TypeError, ValueError):
+            vals = None
+            finite_ok = False
+        if space == "SP-C":
+            nonneg_int_ok: bool | str = bool(
+                vals is not None
+                and finite_ok
+                and (vals >= 0).all()
+                and np.equal(vals, np.floor(vals)).all()
+            )
+        else:
+            nonneg_int_ok = "not_applicable"
+        checks = {
+            "corrected_provided": True,
+            "dimensions_match": dims_ok,
+            "row_labels_match": rows_ok,
+            "column_labels_match": cols_ok,
+            "all_finite": finite_ok,
+            "non_negative_integers": nonneg_int_ok,
+        }
+
+    failed = [name for name, val in checks.items() if val is False]
+    passed = not failed
+    return {
+        "rule_id": "B-05",
+        "rule_version": rule_versions.rule_version("B-05"),
+        "space": space,
+        "method": method,
+        "passed": passed,
+        "discarded": not passed,
+        "failed_checks": failed,
+        "checks": checks,
+        "primary_matrix": uncorrected,
+        "secondary_matrix": corrected if passed else None,
+        "primary_role": "uncorrected",
+        "secondary_role": "batch_corrected" if passed else None,
+    }
+
+
 def _write_tsv(rows: list[dict], path: Path, columns: list[str]) -> None:
     pd.DataFrame(rows, columns=columns).to_csv(path, sep="\t", index=False, lineterminator="\n")
 
@@ -215,12 +335,13 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
     space = group_space(studies, runs)
     value_label, offset_key, standing = SPACE_VALUE[space]
 
+    donor_overlap = assess_donor_overlap(ledger)
     matrix_path = out_dir / "integrated_matrix.tsv"
     write_matrix(logged, matrix_path)
     presence.to_csv(out_dir / "presence_table.tsv", sep="\t", lineterminator="\n")
     _write_tsv(ledger, out_dir / "sample_ledger.tsv",
                ["study", "sample", "column", "tissue", "condition", "tissue_original",
-                "condition_original", "status", "reason"])
+                "condition_original", "donor_id", "shared_donor", "status", "reason"])
     _write_tsv([e.to_dict() for e in exclusions], out_dir / "group_exclusions.tsv",
                ["level", "study", "item", "rule_id", "outcome", "reason", "unlock"])
     sensitivity = offset_sensitivity(linear)
@@ -257,8 +378,22 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
     if structure["structure"] in {"partial", "complete"}:
         limitations.append(f"M-07: study-condition structure is '{structure['structure']}'; "
                            "condition effects are partly or fully confounded with study")
-    limitations.append("M-05: donor overlap across studies was not assessed (no study-qualified "
-                       "donor links supplied); undetected overlap stays unknown")
+    if donor_overlap["status"] == "overlap_detected":
+        donor_list = ", ".join(sorted(donor_overlap["shared_donors"]))
+        limitations.append(
+            f"M-05: shared donors detected across studies ({donor_list}); all samples kept "
+            "and donor-annotated; joint inference J = limited"
+        )
+    elif donor_overlap["status"] == "no_overlap_detected":
+        limitations.append(
+            "M-05: no exact donor ID overlap detected across studies; undetected overlap "
+            "without matching study-qualified identifiers stays unknown"
+        )
+    else:
+        limitations.append(
+            "M-05: donor overlap across studies was not assessed (no study-qualified "
+            "donor links supplied); undetected overlap stays unknown"
+        )
     for s in studies:
         limitations.extend(runs[s].limitations)
     outputs = sorted(p.name for p in out_dir.iterdir() if p.name != "manifest.json")
@@ -267,6 +402,7 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
         "value": value_label, offset_key: offset, "base": 2,
         "studies": studies, "common_tissues": group.get("common_tissues"),
         "study_condition_structure": structure,
+        "donor_overlap": donor_overlap,
         "integrated_samples": len(columns), "shared_genes": len(genes),
         "inputs": [{"study": s, "matrix": str(runs[s].upload.matrix_path),
                     "matrix_sha256": runs[s].matrix_sha256,
@@ -276,7 +412,7 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
                     "representation_class": runs[s].representation_class} for s in studies],
         "annotation": runs[studies[0]].annotation.to_dict(),
         "rules": {r: rule_versions.rule_version(r) for r in
-                  ("G-04", "M-01", "M-03", "R-05", "R-06", "T-01", "T-02", "T-03", "N-01", "N-02",
+                  ("G-04", "M-01", "M-03", "M-05", "R-05", "R-06", "T-01", "T-02", "T-03", "N-01", "N-02",
                    "N-03", "N-05", "J-01", "J-02", "J-04", "V-01", "V-02")},
         "software_versions": _software_versions(),
         "limitations": limitations,
@@ -287,4 +423,5 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
     return {**group, "integrated_samples": len(columns), "shared_genes": len(genes),
             "validation_passed": passed, "output_dir": str(out_dir),
             "matrix_sha256": manifest["outputs"]["integrated_matrix.tsv"],
+            "donor_overlap": donor_overlap,
             "group_exclusions": [e.to_dict() for e in exclusions], "limitations": limitations}

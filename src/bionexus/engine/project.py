@@ -47,7 +47,7 @@ _STUDY_KEYS = {"study_id", "matrix", "metadata", "representation", "representati
                "id_namespace", "quantifier_family", "universe_citation", "read_assignment",
                "read_assignment_citation", "j02_claims", "j02_claims_file", "s3_evidence"}
 _FILE_KEYS = {"path", "sha256"}
-_META_KEYS = {"path", "sha256", "sample_column", "tissue_column", "condition_column", "decisions"}
+_META_KEYS = {"path", "sha256", "sample_column", "tissue_column", "condition_column", "donor_column", "decisions"}
 _ANN_KEYS = {"path", "sha256", "release", "gene_id_column", "symbol_column", "entrez_column"}
 _CLAIM_FIELDS = {f.name for f in dataclasses.fields(ComponentClaim)}
 _TUPLE_FIELDS = {f.name for f in dataclasses.fields(ComponentClaim)
@@ -291,7 +291,7 @@ def load_project(project_path: Path, out_dir: Path, *,
             raise ProjectError(f"studies[{i}].study_id must be a non-empty string without : / \\ |")
         m_path, m_sha = _pinned_file(base, st.get("matrix"), f"{sid}.matrix")
         record = {"study": sid, "matrix": str(m_path), "matrix_sha256": m_sha}
-        meta_path, sample_col, tissue_col, cond_col = None, "sample_id", "tissue", "condition"
+        meta_path, sample_col, tissue_col, cond_col, donor_col = None, "sample_id", "tissue", "condition", None
         meta_limitations: tuple[str, ...] = ()
         if st.get("metadata") is not None:
             meta = st["metadata"]
@@ -313,6 +313,7 @@ def load_project(project_path: Path, out_dir: Path, *,
                 sample_col = meta.get("sample_column", sample_col)
                 tissue_col = meta.get("tissue_column", tissue_col)
                 cond_col = meta.get("condition_column", cond_col)
+                donor_col = meta.get("donor_column")
         if "s3_evidence" in st:
             if "j02_claims" in st or "j02_claims_file" in st:
                 raise ProjectError("S3 evidence cannot be combined with direct claims for a study")
@@ -335,6 +336,7 @@ def load_project(project_path: Path, out_dir: Path, *,
                 read_assignment=st.get("read_assignment", "unknown"),
                 read_assignment_citation=st.get("read_assignment_citation"),
                 sample_column=sample_col, tissue_column=tissue_col, condition_column=cond_col,
+                donor_column=donor_col,
                 j02_claims=claims, metadata_limitations=meta_limitations))
         except TypeError as exc:
             raise ProjectError(f"{sid}: {exc}") from None

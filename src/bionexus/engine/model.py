@@ -67,6 +67,7 @@ class StudyUpload:
     sample_column: str = "sample_id"
     tissue_column: str = "tissue"
     condition_column: str = "condition"
+    donor_column: str | None = None
     j02_claims: Mapping[str, ComponentClaim] = field(default_factory=dict)
     # Owner-approved evidence limitations carried by a metadata decision (e.g. body site,
     # biopsy type, preservative); reported, never used to change values or samples.

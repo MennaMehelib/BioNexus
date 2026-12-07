@@ -636,3 +636,23 @@ This milestone closes formal review and J-02 claim handoff for these two A3 prop
 - **Clean wheel installation (no `PYTHONPATH`):** Created fresh venv (`python -m venv --system-site-packages` with offline `pandas`/`numpy` available, no `PYTHONPATH`), installed `bionexus-0.1.0` via `pip install --no-build-isolation --no-deps D:\BioNexus` (exit `0`), verified `bionexus.exe --help` and `bionexus.rule_versions.rule_version("J-02") == "0.2"`.
 - **Live 9-workflow server & CLI test (executed from `$env:TEMP` with `PYTHONPATH` unset):** Launched `bionexus.exe ui --no-open`, verified `GET /`, uploaded matrix/metadata/annotation, ran M1 `intake` (9 records returned), verified HTTP `403` refusal for un-authorized upload integration, loaded demo and ran `assess` (all 4 compatibility outcomes + ranked questions + exclusions), ran `integrate` (`V-01 passed = true`), fetched HTML report, exported & downloaded `.zip`, verified via `POST /api/verify-bundle` (16 members checked), and verified via CLI `bionexus.exe verify-bundle` (exit `0`).
 - **Full pytest suite (`$env:PYTHONPATH="D:\BioNexus\src"`, `pytest -q -rs -p no:cacheprovider`):** **968 passed, 4 skipped, 0 failed** (63.30s).
+
+
+## 2026-12-07 | Phase 1 Completion (`M-05`, `M-07` Tests, `B-05`)
+
+**Independently implemented and verified on branch `implementation/m1-intake` using synthetic fixtures only.**
+
+### 1. Files Modified / Created (Zero Protected Files Touched)
+- `src/bionexus/engine/model.py`: Added optional `donor_column: str | None = None` to `StudyUpload`.
+- `src/bionexus/engine/project.py`: Added `"donor_column"` to `_META_KEYS` and wired it cleanly in `load_project`.
+- `src/bionexus/engine/spt.py`: Updated `_read_metadata` and `_sample_ledger` (shared by `SP-T` and `SP-P`) to preserve exact study-qualified `donor_id` strings verbatim without normalization/folding.
+- `src/bionexus/engine/integrate.py`: Implemented `assess_donor_overlap()` (`M-05`, retaining all samples and annotating `donor_id` and `shared_donor` in `sample_ledger.tsv`, recording `donor_overlap` and `M-05` rule version + limitation in `manifest.json`) and independent `validate_corrected_matrix()` (`B-05` structural post-check validator; no batch correction algorithm implemented or activated).
+- `tests/unit/test_phase1_m05_m07_b05.py`: Added 19 focused synthetic P/N/E unit tests covering `M-05`, all four `M-07` branches (`none`, `partial`, `complete`, `not_applicable`), and `B-05`.
+
+### 2. Independently Verified Test & Protection Evidence
+- **Focused Phase 1 + engine tests (`pytest tests/unit/test_phase1_m05_m07_b05.py tests/unit/test_engine_project.py tests/unit/test_engine_spt.py tests/unit/test_engine_spp.py -v`):** **103 passed, 0 failed** (10.03s).
+- **Full repository pytest suite (`$env:PYTHONPATH="D:\BioNexus\src"`, `pytest -q -rs -p no:cacheprovider`):** **987 passed, 4 skipped, 0 failed** (61.20s). Skips remain the 4 expected Windows platform skips (`chmod 000` ×2, `WinError 1314` symlink ×2).
+- **End-to-end synthetic demo (`python -B scripts/run_demo.py`):** Exited `0`.
+- **M1 AC8 coverage gate (`python -B scripts/coverage_report.py`):** Exited `0` (`AC8 overall: PASS`).
+- **Protected T1.7 & frozen `F01`–`F31` fixtures:** `git diff --name-status 63df4c0..HEAD -- src/bionexus/metadata.py src/bionexus/duplicates.py tests/unit/test_metadata.py tests/unit/test_duplicates.py tests/integration/fixtures/` empty; recomputed SHA-256 hashes verified unchanged (`metadata.py = 9F6315...`, `duplicates.py = C94E79...`, `test_metadata.py = 5A75D5...`, `test_duplicates.py = 8A3F2F...`).
+- **Governance boundaries preserved:** No real `A3`/`A5` datasets accessed; no batch correction (`B-03`/`B-04`) implemented or activated; all `ACCEPT-GATED` and `CONDITIONAL` rules remain disabled by default.

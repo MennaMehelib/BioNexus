@@ -61,6 +61,8 @@ def _read_metadata(upload: StudyUpload) -> pd.DataFrame:
     for column in (upload.tissue_column, upload.condition_column):
         if column not in table:
             table[column] = ""
+    if upload.donor_column and upload.donor_column not in table:
+        table[upload.donor_column] = ""
     return table
 
 
@@ -75,7 +77,8 @@ def _sample_ledger(run: StudyRun, upload: StudyUpload, sample_ids: tuple[str, ..
         for sample in sample_ids:
             reason = "no metadata uploaded: tissue unknown"
             run.sample_ledger.append({"study": run.study_id, "sample": sample, "tissue": "",
-                                      "condition": "", "status": "excluded", "reason": reason})
+                                      "condition": "", "donor_id": "", "status": "excluded",
+                                      "reason": reason})
             run.exclusions.append(Exclusion("sample", run.study_id, sample, "M-03",
                                             Outcome.NEED_FACT.value, reason,
                                             "upload sample metadata with tissue"))
@@ -90,7 +93,7 @@ def _sample_ledger(run: StudyRun, upload: StudyUpload, sample_ids: tuple[str, ..
     missing_tissue: list[str] = []
     for sample in sample_ids:
         rows = by_id.get(sample, [])
-        status, reason, tissue, condition = "included", "", "", ""
+        status, reason, tissue, condition, donor_id = "included", "", "", "", ""
         originals: dict[str, str] = {}
         if not rows:
             status, reason = "excluded", "no exact metadata match (M-01 tier 1)"
@@ -103,6 +106,10 @@ def _sample_ledger(run: StudyRun, upload: StudyUpload, sample_ids: tuple[str, ..
             else:
                 tissue = str(rows[0][upload.tissue_column]).strip()
                 condition = str(rows[0][upload.condition_column]).strip()
+                if upload.donor_column and upload.donor_column in rows[0]:
+                    raw_donor = str(rows[0][upload.donor_column])
+                    # M-05 requires exact study-qualified donor IDs (never normalize/strip characters).
+                    donor_id = raw_donor if raw_donor.strip() else ""
                 originals = {k: str(rows[0][k]) for k in ORIGINAL_LABEL_COLUMNS
                              if k in rows[0]}
                 if not tissue:
@@ -110,7 +117,7 @@ def _sample_ledger(run: StudyRun, upload: StudyUpload, sample_ids: tuple[str, ..
                     rule, unlock, outcome = "M-03", "provide the tissue for this sample", Outcome.NEED_FACT
                     missing_tissue.append(sample)
         run.sample_ledger.append({"study": run.study_id, "sample": sample, "tissue": tissue,
-                                  "condition": condition, **originals,
+                                  "condition": condition, "donor_id": donor_id, **originals,
                                   "status": status, "reason": reason})
         if status == "excluded":
             run.exclusions.append(Exclusion("sample", run.study_id, sample, rule,
@@ -120,7 +127,7 @@ def _sample_ledger(run: StudyRun, upload: StudyUpload, sample_ids: tuple[str, ..
             run.records.append(_record("M-03.condition", "M-03", f"{run.study_id}:{sample}",
                                        Outcome.NEED_FACT, {"sample": sample},
                                        "condition missing; sample integrated (E-8)"))
-        kept[sample] = {"tissue": tissue, "condition": condition, **originals}
+        kept[sample] = {"tissue": tissue, "condition": condition, "donor_id": donor_id, **originals}
     if missing_tissue:
         run.questions.append({"study": run.study_id, "level": "sample", "rule_id": "M-03",
                               "question": f"Provide tissue for {len(missing_tissue)} sample(s)",
