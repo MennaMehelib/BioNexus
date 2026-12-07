@@ -202,8 +202,9 @@ def build_v1_demo_workspace(root: Path) -> dict[str, Any]:
             "sha256": ann.sha256,
             "gene_id_column": ann.gene_id_column,
             "symbol_column": ann.symbol_column,
+            "origin": "server_synthetic_demo",
         },
-        "studies": demo_studies,
+        "studies": [{**st, "origin": "server_synthetic_demo"} for st in demo_studies],
     }
 
 
@@ -338,6 +339,7 @@ class BioNexusWebService:
                     "sha256": digest,
                     "gene_id_column": str(payload.get("gene_id_column") or "gene_id"),
                     "symbol_column": str(payload.get("symbol_column") or "gene_name"),
+                    "origin": "user_upload",
                 }
                 self._save_state(sdir, state)
                 return {
@@ -353,6 +355,7 @@ class BioNexusWebService:
                 raise BioNexusWebError("study_id must be non-empty without : / \\ |", 400, "INVALID_STUDY_ID")
             st = state["studies"].get(study_id) or {
                 "study_id": study_id,
+                "origin": "user_upload",
                 "matrix_path": None,
                 "matrix_sha256": None,
                 "metadata_path": None,
@@ -395,6 +398,8 @@ class BioNexusWebService:
                         "universe_citation", "read_assignment", "read_assignment_citation"):
                 if payload.get(key) is not None and payload.get(key) != "":
                     st[key] = payload[key]
+            # Any user upload touching this study revokes server_synthetic_demo status permanently.
+            st["origin"] = "user_upload"
             state["studies"][study_id] = st
             self._save_state(sdir, state)
             return {
@@ -498,7 +503,7 @@ class BioNexusWebService:
     def run_engine(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         mode = str(payload.get("mode") or "assess")
         space = str(payload.get("space") or "SP-T")
-        data_class = str(payload.get("data_class") or "synthetic")
+        requested_dc = payload.get("data_class")
         offset_c = payload.get("offset_c", 1.0)
         owner_auth = payload.get("owner_authorization")
         selected_ids = payload.get("study_ids")
@@ -521,6 +526,35 @@ class BioNexusWebService:
                 studies = all_studies
             if not studies:
                 raise BioNexusWebError("no studies available to run", 400, "NO_STUDIES")
+
+            all_server_demo = (
+                ann.get("origin") == "server_synthetic_demo"
+                and all(st.get("origin") == "server_synthetic_demo" for st in studies)
+            )
+            if not all_server_demo:
+                if requested_dc == "synthetic":
+                    raise BioNexusWebError(
+                        "user-uploaded datasets cannot be classified as 'synthetic'; uploaded datasets "
+                        "are enforced server-side as 'real' (assess mode is permitted without authorization; "
+                        "integrate mode requires explicit Owner authorization)",
+                        403,
+                        "DATA_CLASS_MISCLASSIFICATION",
+                    )
+                if requested_dc not in (None, "real"):
+                    raise BioNexusWebError(
+                        f"invalid data_class: {requested_dc!r}",
+                        400,
+                        "INVALID_DATA_CLASS",
+                    )
+                data_class = "real"
+            else:
+                if requested_dc not in (None, "synthetic", "real"):
+                    raise BioNexusWebError(
+                        f"invalid data_class: {requested_dc!r}",
+                        400,
+                        "INVALID_DATA_CLASS",
+                    )
+                data_class = str(requested_dc or "synthetic")
 
             project_studies = []
             for st in studies:
@@ -652,23 +686,50 @@ class BioNexusWebService:
         with self._lock:
             sdir = self._session_dir(session_id)
             rdir = self._run_dir(session_id, run_id)
+            run_ver = verify_run(rdir)
+            if not run_ver["passed"]:
+                raise BioNexusWebError(
+                    "refusing export: run directory failed verification: "
+                    + "; ".join(run_ver.get("problems") or ["unknown run verification failure"]),
+                    409,
+                    "RUN_VERIFY_FAILED",
+                )
+            expected_rm_sha = sha256_file(rdir / "run_manifest.json")
             exports_dir = sdir / "exports"
             exports_dir.mkdir(parents=True, exist_ok=True)
             bundle_path = exports_dir / f"{run_id}_bundle.zip"
+            state = self._load_state(sdir)
+            exports_map = state.setdefault("exports", {})
             if not bundle_path.exists():
                 try:
                     info = export_bundle(rdir, bundle_path)
                 except ExportError as exc:
                     raise BioNexusWebError(str(exc), 409, "EXPORT_REFUSED") from None
+                exports_map[run_id] = info["bundle_sha256"]
+                self._save_state(sdir, state)
             else:
-                ver = verify_bundle(bundle_path)
+                actual_sha = sha256_file(bundle_path)
+                pinned_sha = exports_map.get(run_id)
+                if pinned_sha and actual_sha != pinned_sha:
+                    raise BioNexusWebError(
+                        "cached export bundle SHA-256 changed since export",
+                        409,
+                        "BUNDLE_VERIFY_FAILED",
+                    )
                 info = {
                     "bundle_path": str(bundle_path),
-                    "bundle_sha256": sha256_file(bundle_path),
-                    "run_manifest_sha256": ver.get("run_manifest_sha256"),
-                    "run_verification": verify_run(rdir),
+                    "bundle_sha256": actual_sha,
+                    "run_manifest_sha256": expected_rm_sha,
+                    "run_verification": run_ver,
                 }
             b_ver = verify_bundle(bundle_path)
+            if not b_ver["passed"] or b_ver.get("run_manifest_sha256") != expected_rm_sha:
+                raise BioNexusWebError(
+                    "export bundle failed verification: "
+                    + "; ".join(b_ver.get("problems") or ["run manifest digest mismatch"]),
+                    409,
+                    "BUNDLE_VERIFY_FAILED",
+                )
             return {
                 **info,
                 "bundle_verification": b_ver,
@@ -682,6 +743,10 @@ class BioNexusWebService:
             bundle_path = sdir / "exports" / f"{rid}_bundle.zip"
             if not bundle_path.is_file():
                 raise BioNexusWebError("bundle has not been exported yet", 404, "BUNDLE_NOT_FOUND")
+            state = self._load_state(sdir)
+            pinned_sha = (state.get("exports") or {}).get(rid)
+            if pinned_sha and sha256_file(bundle_path) != pinned_sha:
+                raise BioNexusWebError("cached export bundle SHA-256 changed since export", 409, "BUNDLE_VERIFY_FAILED")
             ver = verify_bundle(bundle_path)
             if not ver["passed"]:
                 raise BioNexusWebError("bundle failed verification", 409, "BUNDLE_VERIFY_FAILED")
@@ -827,9 +892,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           </select>
         </div>
         <div>
-          <label for="runDataClass">Data Class</label>
+          <label for="runDataClass">Data Class (uploads forced to real)</label>
           <select id="runDataClass" onchange="toggleOwnerAuth()">
-            <option value="synthetic">synthetic</option>
+            <option value="synthetic">synthetic (server demo only)</option>
             <option value="real">real (requires Owner auth to integrate)</option>
           </select>
         </div>
@@ -970,6 +1035,12 @@ async function uploadSelected() {
 
 function renderSession(s) {
   const ann = s.annotation;
+  const hasUploads = (ann && ann.origin !== 'server_synthetic_demo')
+    || (s.studies || []).some(st => st.origin !== 'server_synthetic_demo');
+  if (hasUploads) {
+    document.getElementById('runDataClass').value = 'real';
+    toggleOwnerAuth();
+  }
   document.getElementById('annInfo').innerHTML = ann
     ? `Pinned Annotation: <code>${esc(ann.release)}</code> &middot; SHA-256: <code>${esc(ann.sha256.slice(0, 20))}...</code>`
     : 'Annotation: none loaded yet.';

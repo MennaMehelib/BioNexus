@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import stat
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -321,6 +322,26 @@ def render_html(run_dir: Path) -> str:
 """
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Windows symlink or an NTFS directory junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if callable(isjunction) and isjunction(path):
+            return True
+        st = os.lstat(path)
+    except OSError:
+        return False
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if attrs & reparse_attr:
+        return True
+    if getattr(st, "st_reparse_tag", 0) != 0:
+        return True
+    return False
+
+
 def _validate_rel_member(rel: str) -> None:
     if not rel or "\\" in rel or rel.startswith("/"):
         raise ExportError(f"unsafe bundle member path: {rel!r}")
@@ -347,6 +368,11 @@ def export_bundle(run_dir: Path, out_path: Path) -> dict[str, Any]:
     """Verify ``run_dir``, embed ``report.html`` and ``bundle_manifest.json``, and atomically write a ZIP bundle."""
     run_dir_raw = Path(run_dir)
     out_path_raw = Path(out_path)
+    if _is_symlink_or_junction(run_dir_raw):
+        raise ExportError(f"refusing symlink or directory junction as run directory: {run_dir_raw}")
+    if _is_symlink_or_junction(out_path_raw) or _is_symlink_or_junction(out_path_raw.parent):
+        raise ExportError(f"refusing symlink or directory junction in export output path: {out_path_raw}")
+
     run_dir_res = run_dir_raw.resolve()
     out_path_res = out_path_raw.resolve()
 
@@ -359,15 +385,24 @@ def export_bundle(run_dir: Path, out_path: Path) -> dict[str, Any]:
     html_bytes = render_html(run_dir_res).encode("utf-8")
 
     files: list[tuple[str, Path]] = []
-    for path in sorted(run_dir_res.rglob("*"), key=lambda p: p.as_posix()):
-        if path.is_symlink():
-            raise ExportError(f"refusing symlink inside run directory: {path}")
-        if path.is_file():
-            rel = path.relative_to(run_dir_res).as_posix()
+    for dirpath, dirnames, filenames in os.walk(run_dir_res, followlinks=False):
+        dp = Path(dirpath)
+        for dname in sorted(dirnames):
+            dpath = dp / dname
+            if _is_symlink_or_junction(dpath):
+                raise ExportError(f"refusing symlink or directory junction inside run directory: {dpath}")
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if _is_symlink_or_junction(fpath):
+                raise ExportError(f"refusing symlink or directory junction inside run directory: {fpath}")
+            if not fpath.resolve().is_relative_to(run_dir_res):
+                raise ExportError(f"refusing path escaping run directory: {fpath}")
+            rel = fpath.relative_to(run_dir_res).as_posix()
             _validate_rel_member(rel)
             if rel in {"report.html", "bundle_manifest.json"}:
                 raise ExportError(f"run directory already contains reserved bundle file: {rel}")
-            files.append((rel, path))
+            files.append((rel, fpath))
+    files.sort(key=lambda item: item[0])
 
     run_manifest_sha = sha256_file(run_dir_res / "run_manifest.json")
     out_path_res.parent.mkdir(parents=True, exist_ok=True)

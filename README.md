@@ -25,7 +25,10 @@ BioNexus V1 evaluates whether heterogeneous bulk RNA-seq gene-level datasets and
 ### Non-Negotiable Safety & Provenance Rules
 - **Input Immutability:** Original matrices, metadata, annotations, and decision artifacts are hashed with SHA-256 and never overwritten or modified.
 - **No Silent Value Distortion:** BioNexus never silently zero-fills missing genes, imputes `NA`s, rounds floating-point values, or reconstructs counts from TPM/FPKM/RPKM.
-- **Real-Data Owner Authorization Guard:** Integrating a project with `data_class: "real"` in `integrate` mode fails closed (`EXIT_UNAUTHORIZED = 4` / HTTP `403`) unless explicit `--owner-authorization` text is provided and recorded in `run_manifest.json`. Compatibility-only `assess` runs remain permitted without producing any matrix.
+- **Real-Data Owner Authorization Guard & Trust Boundaries:** Integrating a project with `data_class: "real"` in `integrate` mode fails closed (`EXIT_UNAUTHORIZED = 4` / HTTP `403`) unless explicit `--owner-authorization` text is provided and recorded in `run_manifest.json`. Compatibility-only `assess` runs remain permitted without producing any matrix.
+  - **Web UI (`bionexus ui`):** The local server enforces **server-side dataset origin classification**. Only datasets created server-side via `load-demo` may run as `synthetic`. Any session containing user-uploaded files is locked to `data_class = "real"` server-side (even if a request attempts to submit `data_class: "synthetic"` or omit `data_class`), blocking un-authorized integration with HTTP `403`.
+  - **Local CLI (`bionexus integrate`):** `project.json` treats `data_class` as an explicit local-operator project declaration, assuming trusted local execution of project manifests.
+- **Fail-Closed Export & Windows NTFS Junction Protection:** `export_bundle` verifies `run_dir` integrity (`verify_run`), refuses overwrites, rejects paths inside `run_dir`, and rejects symlinks as well as Windows NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT` / reparse tags) on `run_dir`, `out_path`, `out_path.parent`, and any descendant directory/file. Repeated `POST /api/.../export` and `GET /.../bundle.zip` Web UI calls re-verify both `run_dir` (`verify_run`) and the cached archive's SHA-256 + internal manifest (`verify_bundle`), failing closed with HTTP `409` if either was modified.
 - **Gated Rules Remain Governed:** Disabled or conditional rules (`T-03`, `G-01`–`G-04` conditional hooks, `N-05`, etc.) stay controlled by `src/bionexus/rules_register.json` and fail closed unless authorized.
 
 ---
@@ -173,5 +176,7 @@ python scripts/coverage_report.py
 
 ### Known V1 Limitations
 - **`SP-C` (ComBat-seq batch-corrected integration space)** is intentionally not implemented in V1 and fails closed (`ProjectError`).
+- **Local CLI `data_class` trust boundary:** While the Web UI prevents caller-supplied `data_class="synthetic"` misclassification via server-side origin tracking, local CLI `project.json` files rely on the operator's local `data_class` declaration.
 - **Windows platform test skips (4 expected skips):** POSIX `chmod 000` permissions tests (2) and Windows symlink privilege `WinError 1314` tests (2) skip cleanly on unprivileged Windows hosts.
+- **Branch & Governance History:** Full V1 CLI wiring (`integrate`, `assess`, `verify-run`, `report-html`, `export`, `verify-bundle`, `ui`) and V1 release modules were completed on `implementation/m1-intake` (superseding the earlier Stage S2 `assess`/`verify-run`-only product CLI scope), while preserving `main`, protected T1.7 metadata/duplicate modules (`metadata.py`, `duplicates.py`, `test_metadata.py`, `test_duplicates.py`), and frozen `F01`–`F31` fixtures untouched.
 - **Real-study governance:** Real public datasets (e.g., `A3`/`A6`) carry strict historical provenance boundaries recorded in [BIONEXUS_RECORD.md](BIONEXUS_RECORD.md); integration requires explicit Owner authorization and satisfied S3/J-02/metadata decision bindings.

@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
+import sys
+import types
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from bionexus.engine.export import ExportError, export_bundle, render_html, verify_bundle
+from bionexus.engine.export import (
+    ExportError,
+    _is_symlink_or_junction,
+    export_bundle,
+    render_html,
+    verify_bundle,
+)
 from bionexus.engine.project import EXIT_OK, run_project
 from bionexus.engine.synthetic import build_fixture, write_project
 
@@ -139,3 +150,45 @@ def test_verify_bundle_detects_tampering_missing_extra_and_traversal(verified_ru
 
     # 4. Non-existent archive
     assert verify_bundle(tmp_path / "does_not_exist.zip")["passed"] is False
+
+
+def test_is_symlink_or_junction_detects_windows_reparse_attribute(monkeypatch, tmp_path):
+    target = tmp_path / "dir_entry"
+    target.mkdir()
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: types.SimpleNamespace(
+            st_mode=stat.S_IFDIR,
+            st_file_attributes=getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+            st_reparse_tag=0,
+        ),
+    )
+    assert _is_symlink_or_junction(target) is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction test")
+def test_export_bundle_rejects_windows_directory_junctions(verified_runs, tmp_path):
+    run_dir = verified_runs["run_integ"]
+
+    # 1. Junction as run_dir itself
+    target_outside = tmp_path / "outside_target"
+    target_outside.mkdir()
+    junc_run = tmp_path / "junc_run"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_run), str(run_dir)], check=True, capture_output=True)
+    with pytest.raises(ExportError, match="junction"):
+        export_bundle(junc_run, tmp_path / "out1.zip")
+
+    # 2. Junction as export output parent directory
+    junc_out_dir = tmp_path / "junc_out_dir"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_out_dir), str(target_outside)], check=True, capture_output=True)
+    with pytest.raises(ExportError, match="junction"):
+        export_bundle(run_dir, junc_out_dir / "out2.zip")
+
+    # 3. Junction placed inside run_dir (even an empty dir junction)
+    empty_ext = tmp_path / "empty_ext"
+    empty_ext.mkdir()
+    junc_inside = run_dir / "linked_subdir"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_inside), str(empty_ext)], check=True, capture_output=True)
+    with pytest.raises(ExportError, match="junction"):
+        export_bundle(run_dir, tmp_path / "out3.zip")
