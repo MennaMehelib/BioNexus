@@ -285,3 +285,322 @@ The accepted T1.8 implementation was committed locally as `f7d43e5` on 2026-11-2
 - Preserve all remaining untracked review artifacts, diffs, backups and the T1.8 handoff ZIP. They were not included in the T1.8 commit. Do not stage, commit, push, reset, clean, stash or delete them without explicit owner instruction.
 - Do not modify protected T1.1–T1.7 files as part of T1.8 closure.
 - Any future change must cite its specific accepted decision, confirmed defect, test result or owner-approved requirement.
+
+## S3 narrow Engine-to-CLI integration (2026-12-07)
+
+**Owner-authorized scope.** Add assess and verify-run on implementation/m1-intake at 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0. Preserve target intake and protected T1.7. Source was read-only at 23f3ef8d8f335a3eb0053d3a2ea8cc5637ad7eaa. This change does not implement the separate S3 extraction or reviewer-transition workflow.
+
+**Implementation.** Verified 171 pins against the transfer manifest and the narrow design plan before editing, and checked the chosen runtime/test import closure. Reused Engine project claim loading, J-02 adjudication, question ranking, assessment and run verification. Added the Engine package to setuptools, kept the target CLI intake implementation, and selected only assess and verify-run at registration and dispatch. Existing integrated-matrix fixture assertions run through a test-only synthetic Engine parser; product CLI tests assert integrate is unavailable. Applied only J-02 and N-03 v0.2 registry deltas and matching target registry test expectations. Authority is the source approved Rule Cards J-02 and N-03 v0.2 and Owner Addendum §§29.1–29.3 and §29.6.14. T-02 remains v0.1. G-04 remains v0.1 and deferred rules and correction gates were not activated.
+
+**Independently verified execution.** PowerShell used the existing isolated Python interpreter below (Python 3.10.20, pandas 2.3.3, NumPy 1.26.4, pytest 9.2.0). Subsequent test runs used fresh temp directories and disabled pytest's cache and Python bytecode writes. Counts below come from this execution, not earlier agent reports.
+
+    $py='C:\Users\ALFORS~1\AppData\Local\Temp\bionexus-t19-pytest-fb314af3b44b46df9a60194c0d33a4ed\Scripts\python.exe'
+    $env:PYTHONPATH=(Join-Path (Get-Location) src)
+    & $py -B -m bionexus.cli --help
+    & $py -B -m bionexus.cli intake --help
+    $files=Get-ChildItem tests/unit/test_engine_*.py,tests/unit/test_j02*.py,tests/unit/test_decisions.py,tests/unit/test_rule_activation_decisions.py,tests/unit/test_study_activation.py,tests/unit/test_rules.py,tests/unit/test_metadata.py,tests/unit/test_duplicates.py,tests/unit/test_fileio.py,tests/unit/test_provenance.py,tests/integration/test_intake.py | ForEach-Object FullName
+    & $py -B -m pytest -p no:cacheprovider --basetemp "$scratch\focused" -q --tb=short @files
+    & $py -B -m pytest -p no:cacheprovider --basetemp $diagnostic -xq --tb=short tests/unit/test_engine_project.py tests/unit/test_engine_spt.py tests/unit/test_engine_spp.py
+    & $py -B -m pytest -p no:cacheprovider --basetemp $intake -q --tb=short tests/unit/test_metadata.py tests/unit/test_duplicates.py tests/unit/test_fileio.py tests/unit/test_provenance.py tests/integration/test_intake.py
+
+- Both help checks printed the expected surfaces. Combined focused run exited 1 with 645 passed, 64 failed and 4 skipped (64.32s). Every failure was in the transferred test_decisions.py and asserted G-04 v0.2 where the target registry retains v0.1. No rule version outside scope or imported test expectation was changed to mask this conflict.
+- Engine diagnostic selection exited 0 with 84 passed (12.58s). Protected intake selection without an explicit subprocess PYTHONPATH exited 1 with 401 passed and 3 skipped; its sole failure was subprocess import of bionexus. The same selection with the explicit PYTHONPATH shown above exited 0 with 402 passed and 3 skipped (20.77s).
+- Packaging validation exited 0. In fresh scratch, copied only the target src tree and pyproject.toml, then ran the commands below. The installed package imported J-02 and Engine project, read the packaged J-02 v0.2 and T-02 v0.1 entries, and displayed only intake, assess and verify-run. No network access.
+
+    & $py -B -m pip --disable-pip-version-check wheel --no-index --no-deps --no-build-isolation --wheel-dir "$scratch\wheels" "$scratch\project"
+    & $py -B -m pip --disable-pip-version-check install --no-index --no-deps --target "$scratch\installed" $wheel
+    $env:PYTHONPATH="$scratch\installed"
+    & $py -B -c "from pathlib import Path; import bionexus, bionexus.j02, bionexus.engine.project; from bionexus import rule_versions; print(bionexus.__file__); assert 'installed' in Path(bionexus.__file__).parts; assert rule_versions.rule_version('J-02')=='0.2'; assert rule_versions.rule_version('T-02')=='0.1'"
+    & $py -B -m bionexus.cli --help
+
+**Status: IMPLEMENTED_VALIDATION_INCOMPLETE.** The full regression suite was gated on a passing focused suite and was not run. The outstanding decision is how to validate the imported G-04 v0.2 contract on a target pinned to v0.1 without changing the approved scope. No S3 acceptance is claimed. HEAD remains 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0. Four tracked implementation/test files and this record are modified; the 35 transferred source/test files are untracked. No file was staged, committed or pushed; pre-existing untracked material was preserved.
+
+### Hash receipts
+
+Protected files before and after validation:
+
+- src/bionexus/metadata.py | 9f6315efa934a32f94171b5446e9ae1c12784bc4ac9ab0b6396a8407f631d7aa
+- tests/unit/test_metadata.py | 5a75d557292647ccf01adedfe469993f04c283804b0b25b72dfc809d1694a118
+- src/bionexus/duplicates.py | c94e7988ec52e565a7c52e5809dbc8de21335aca750bb4570ca0857a7626fdb2
+- tests/unit/test_duplicates.py | 8a3f2fddc3f0e505e8ecd47a5c2ff994bd12af105d0c54b215e3fe4989e59deb
+
+The record SHA-256 immediately before this append was 9feb0ef53739753fca463dba6b109efb2ee0d16e9b4ec1107e4d5dc45150d452. The record is the audit log and does not contain its own final digest. Implementation files below list approved source fingerprint, target before, and final target. A source fingerprint for a scoped edit is a reference, not a wholesale copy.
+
+| File | Source preflight SHA-256 | Target before | Final SHA-256 |
+|---|---|---|---|
+| pyproject.toml | 7909e421f14efd96b4391851dc03dd9f64871c343ccea97fb9dff7ad14a4911d | def476ba58e5f6e75f90ce04f21e9ae9637b6c593676cf7edb2be09f08ff13fe | 7909e421f14efd96b4391851dc03dd9f64871c343ccea97fb9dff7ad14a4911d |
+| src/bionexus/cli.py | d811087150045aa3734fbf4cb013073fb51901c925c4e09a5906946bef4f8d46 | d92672a2cedd55620675f0bde48f1a79acf0dc1e5289514e2b03f935b6862b2e | ab42c1f0eb00507bd0fbca2129288e79456ab78b94fb74bea0913a37a72ef6af |
+| src/bionexus/compatibility.py | 35373ff216f17f4e5ec11dae6585bc960e5091cb8d2d83982f2e5157c4c645c4 | absent | 35373ff216f17f4e5ec11dae6585bc960e5091cb8d2d83982f2e5157c4c645c4 |
+| src/bionexus/decisions.py | 4dc13cc6757632622510bf4d1301cbc973d40e3ac778bb73a0851c1a3efe4116 | absent | 4dc13cc6757632622510bf4d1301cbc973d40e3ac778bb73a0851c1a3efe4116 |
+| src/bionexus/engine/__init__.py | 4a311596cb6fe36e90e3e81e04fcc1f38aa675cf2f36ce5c0ce0b64f6c97a176 | absent | 4a311596cb6fe36e90e3e81e04fcc1f38aa675cf2f36ce5c0ce0b64f6c97a176 |
+| src/bionexus/engine/_num.py | bcd5a081abb6fc9b99ef17243aa8af706a1e56319adf68adfc48279785daee0c | absent | bcd5a081abb6fc9b99ef17243aa8af706a1e56319adf68adfc48279785daee0c |
+| src/bionexus/engine/cli_commands.py | 98537556a59bb2914a69e4eaf7e4d0878eb2bd91ed729f470dbf6cbd2a960973 | absent | f0a15e117a192055f487ee003743ab6a310e5ccfe1be3648efe270538b7bac5c |
+| src/bionexus/engine/compat.py | 96609e99d647eb0034c93e6cc40fbe9adaa53458eeac0d2628e88e44efc0e038 | absent | 96609e99d647eb0034c93e6cc40fbe9adaa53458eeac0d2628e88e44efc0e038 |
+| src/bionexus/engine/integrate.py | 744f69f5af06b1dd53bb10ae9cf93573c17cf4de2c3a3747dc5bc18734a519b7 | absent | 744f69f5af06b1dd53bb10ae9cf93573c17cf4de2c3a3747dc5bc18734a519b7 |
+| src/bionexus/engine/mapping.py | c5386247da2e92d77573c614420a2295cc53f96d37c68967f8de1ac86565101f | absent | c5386247da2e92d77573c614420a2295cc53f96d37c68967f8de1ac86565101f |
+| src/bionexus/engine/model.py | ceff2a4fb0bc567d51878a4ad10398ae8014720abe188e31e285f73f40502dc2 | absent | ceff2a4fb0bc567d51878a4ad10398ae8014720abe188e31e285f73f40502dc2 |
+| src/bionexus/engine/parse.py | 2d96983a7ace5f87988480671e1fd58cffd782bcd6e7decd5d1fb3a83c288f17 | absent | 2d96983a7ace5f87988480671e1fd58cffd782bcd6e7decd5d1fb3a83c288f17 |
+| src/bionexus/engine/project.py | 46e4cfdc3d429ce302583a94096211b209dd9e6a906671f52e8c4388eac57a88 | absent | 46e4cfdc3d429ce302583a94096211b209dd9e6a906671f52e8c4388eac57a88 |
+| src/bionexus/engine/run.py | bc025ec2e2e51cca40dcfee07b4320c67f8c40290a35f55e49d86e7f6b62fc4b | absent | bc025ec2e2e51cca40dcfee07b4320c67f8c40290a35f55e49d86e7f6b62fc4b |
+| src/bionexus/engine/spp.py | 41cebe27b35b2391d51f689e7dd3fb056247c474b4cbe27837e20694b57ed7cb | absent | 41cebe27b35b2391d51f689e7dd3fb056247c474b4cbe27837e20694b57ed7cb |
+| src/bionexus/engine/spt.py | 2e920752ea18cfa72c3f1eab750c8d0ed60cea86bff99aed49cd3fd521aad15c | absent | 2e920752ea18cfa72c3f1eab750c8d0ed60cea86bff99aed49cd3fd521aad15c |
+| src/bionexus/engine/synthetic.py | 1433e3516364e029d1262bbbe37729d4460bb15bd8c08937d553ecdf48db6025 | absent | 1433e3516364e029d1262bbbe37729d4460bb15bd8c08937d553ecdf48db6025 |
+| src/bionexus/genes.py | 9503c2219680ca4a125cdf7ecd858e5df50aa5f1c408a5826d8fc1255e42b80a | absent | 9503c2219680ca4a125cdf7ecd858e5df50aa5f1c408a5826d8fc1255e42b80a |
+| src/bionexus/integration.py | e989ce45c80dea8f813c8de24bb7190d7f97a81b1928427e3cf351524599883c | absent | e989ce45c80dea8f813c8de24bb7190d7f97a81b1928427e3cf351524599883c |
+| src/bionexus/j02.py | ff301c792f6633edce7ba3a6ad802587bede2bfdab1643ebf4f38414fdf9ad73 | absent | ff301c792f6633edce7ba3a6ad802587bede2bfdab1643ebf4f38414fdf9ad73 |
+| src/bionexus/metadata_assessment.py | fc45caaaf35e067de6d61eace0675f318d162bc9872e9e98a0377aaf9c7f9fcd | absent | fc45caaaf35e067de6d61eace0675f318d162bc9872e9e98a0377aaf9c7f9fcd |
+| src/bionexus/rule_versions.py | 26a0d26054953c198b451d11ecc79b3e9b7c09d1726c8a88b4cced4dd437e996 | absent | 26a0d26054953c198b451d11ecc79b3e9b7c09d1726c8a88b4cced4dd437e996 |
+| src/bionexus/rules_register.json | 018056dcc006005baa8bdeb05c5fb9cf3fb2ce9571766c1941e7ffd96c0c8f55 | a9ce1cca0d6911966d7813a0234896ad864126ad6161b4b87ef29c69e372a1e6 | 737dd092e017fb1a86440c4b74442bb4ae48d3543a792d62e34aa57fe91f9c82 |
+| src/bionexus/study_activation.py | 374ee11119e71e820a4e2b2fc0363f0df0f7a15df8921cf6d5215595b1eab07c | absent | 374ee11119e71e820a4e2b2fc0363f0df0f7a15df8921cf6d5215595b1eab07c |
+| src/bionexus/transforms.py | e2276f539156b5161bf4978a2c0c2690e80301751c5c8cfd82f2b9362cdadc74 | absent | e2276f539156b5161bf4978a2c0c2690e80301751c5c8cfd82f2b9362cdadc74 |
+| src/bionexus/workflow.py | 699b4fe51579c8fa8ebe76d283064789da57870bd7aa9e6d2808ebedd6dc124d | absent | 699b4fe51579c8fa8ebe76d283064789da57870bd7aa9e6d2808ebedd6dc124d |
+| tests/unit/test_decisions.py | 65cb9c8b3122402b783e838904a84a4ef1f2248b7f92694321fc4fdaab6f1638 | absent | 65cb9c8b3122402b783e838904a84a4ef1f2248b7f92694321fc4fdaab6f1638 |
+| tests/unit/test_engine_d3_precision.py | b4eec490d97b8fb9c129e82c5d0ef5760a3be883e0a2746475f8cd668a27e808 | absent | b4eec490d97b8fb9c129e82c5d0ef5760a3be883e0a2746475f8cd668a27e808 |
+| tests/unit/test_engine_entrez.py | 9216455a8517f771af446bbee2111db88c14087f87c1dbae7ea5eb07c7e46750 | absent | 9216455a8517f771af446bbee2111db88c14087f87c1dbae7ea5eb07c7e46750 |
+| tests/unit/test_engine_fpkm_uq.py | 8f07d75dc1fc08f96000d5f4a311ca0625a504c730c9d93fd935759b59662827 | absent | 8f07d75dc1fc08f96000d5f4a311ca0625a504c730c9d93fd935759b59662827 |
+| tests/unit/test_engine_project.py | 9168954e1209c42923789ddcf427b69d83c6808b0d8d6db7111add95d21480d6 | absent | 0ef46c8d0d49267d6fe23db3b7c47efdd4bc00bc97eb20ff7ad12e2fb1b3120e |
+| tests/unit/test_engine_spp.py | 1ecbbf5fd829a62f99a2ce70ee9a3d48eedb651944e70fb5924d37a86b1bff1b | absent | 1ecbbf5fd829a62f99a2ce70ee9a3d48eedb651944e70fb5924d37a86b1bff1b |
+| tests/unit/test_engine_spt.py | ad0e8c231447524efbe748c4505bcac648da3751f80ba617ba4bbf11cb5221f7 | absent | ad0e8c231447524efbe748c4505bcac648da3751f80ba617ba4bbf11cb5221f7 |
+| tests/unit/test_engine_tissue_map.py | 5ede138bdc6b241c585ff975632166271f08feb710afe329deec7816c6237b45 | absent | 5ede138bdc6b241c585ff975632166271f08feb710afe329deec7816c6237b45 |
+| tests/unit/test_j02.py | 5108292aaac7367accf1243dcaa0c46a65d9db696cf6eb8c01c0a7e9b9e624fe | absent | 5108292aaac7367accf1243dcaa0c46a65d9db696cf6eb8c01c0a7e9b9e624fe |
+| tests/unit/test_j02_e1.py | da1ae081f3744810134413df961299e884fdb09c164d5f039c334fe0360f8286 | absent | da1ae081f3744810134413df961299e884fdb09c164d5f039c334fe0360f8286 |
+| tests/unit/test_rule_activation_decisions.py | bf4f368b6665f92d59c1374aeda7db7a4d6f10f694a3367f0ad535c0382fe852 | absent | bf4f368b6665f92d59c1374aeda7db7a4d6f10f694a3367f0ad535c0382fe852 |
+| tests/unit/test_rules.py | 72fac066353d210e92b667c7c6f3e74232e738bab51301f48237acb1e3e67ecf | ca08f23001b3313d215237f92088583915bdeb6ec588b4c609cef3e7a1dca14e | 43268eb5151c2d2b8667495354ff3afb41b25eda266c45d822b3be297e93f7ce |
+| tests/unit/test_study_activation.py | f6e392a56ed92eab64b354a7bef28daa8b16a43dd0fa6d088e942a5a370b7dbc | absent | f6e392a56ed92eab64b354a7bef28daa8b16a43dd0fa6d088e942a5a370b7dbc |
+
+
+### G-04 test-only version reconciliation
+
+The Owner authorized exactly two assertion edits in tests/unit/test_decisions.py. At lines 119 and 152, decision records now assert equality to rule_versions.rule_version("G-04"). The source-specific v0.2 literals were removed; every test case, behavioral assertion and stub/version check remains. The unchanged tests/unit/test_rules.py registry-matrix test independently pins G-04 to v0.1 through its default expectation and permits only the existing J-02/N-03 overrides. No production code, registry, protected T1.7 file or deferred gate changed in this adjustment.
+
+Historical reported combined gate: 645 passed, 64 failed, 4 skipped. Independently executed in this adjustment using Python 3.10.20 and pytest 9.2.0, with target src on PYTHONPATH and fresh scratch for each invocation:
+
+    $py='C:\Users\ALFORS~1\AppData\Local\Temp\bionexus-t19-pytest-fb314af3b44b46df9a60194c0d33a4ed\Scripts\python.exe'
+    $env:PYTHONPATH=(Join-Path (Get-Location) src)
+    $scratch=Join-Path $env:TEMP ('bionexus_g04_validation_'+[guid]::NewGuid().ToString('N'))
+    & $py -B -m pytest -p no:cacheprovider --basetemp "$scratch\decisions" -q --tb=short tests/unit/test_decisions.py
+    $files=Get-ChildItem tests/unit/test_engine_*.py,tests/unit/test_j02*.py,tests/unit/test_decisions.py,tests/unit/test_rule_activation_decisions.py,tests/unit/test_study_activation.py,tests/unit/test_rules.py,tests/unit/test_metadata.py,tests/unit/test_duplicates.py,tests/unit/test_fileio.py,tests/unit/test_provenance.py,tests/integration/test_intake.py | ForEach-Object FullName
+    & $py -B -m pytest -p no:cacheprovider --basetemp "$scratch\focused" -q --tb=short @files
+    & $py -B -m pytest -p no:cacheprovider --basetemp "$scratch\full" -q --tb=short
+
+- Decision suite: 76 passed in 1.57s, exit 0. All 64 previously failing cases ran.
+- Combined focused gate: 709 passed, 4 skipped in 43.07s, exit 0.
+- Full configured suite: 932 passed, 4 skipped in 67.75s, exit 0. No exclusions added.
+
+Verified SHA-256 before and after:
+- src/bionexus/metadata.py: 9f6315efa934a32f94171b5446e9ae1c12784bc4ac9ab0b6396a8407f631d7aa
+- tests/unit/test_metadata.py: 5a75d557292647ccf01adedfe469993f04c283804b0b25b72dfc809d1694a118
+- src/bionexus/rules_register.json: 737dd092e017fb1a86440c4b74442bb4ae48d3543a792d62e34aa57fe91f9c82
+- tests/unit/test_rules.py: 43268eb5151c2d2b8667495354ff3afb41b25eda266c45d822b3be297e93f7ce
+
+The decision test SHA-256 changed from 65cb9c8b3122402b783e838904a84a4ef1f2248b7f92694321fc4fdaab6f1638 to 8905372ae9f5af70d11f6d6bfeaec1a280648b55f8d0aae23cdf04637c9b05f9. Reversing the two line edits in memory recovered the starting hash.
+
+Starting and final Git status: implementation/m1-intake at 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0, tracking the local origin/implementation/m1-intake ref, with the same previously modified tracked paths and untracked inventory. This adjustment edits the already untracked decision test and appends this already modified record. The index remains unchanged. No commit or push. The focused validation blocker is closed. S3 extraction and reviewer-transition acceptance remain out of scope.
+
+
+### S3 GEO proposal and reviewer workflow
+
+**Owner-authorized scope.** Add an S3-specific evidence review artifact that binds the exact proposal, study, input hashes, purpose/component and sample scope to an authorized reviewer decision. Keep original intake, protected T1.7, rule versions, CLI commands and existing decision schemas intact. Work only in the target checkout.
+
+**Implementation.** engine/evidence.py reads a hash-pinned derived GEO metadata TSV, retains repeated fields and empty cells by source column and GSM, and emits deterministic unreviewed proposals for recognized explicit statements. Conflicting supported values remain recorded as incomplete evidence. A6 HTSeq counts and Cufflinks FPKM are separate value-space proposals. The narrow extraction rules do not infer quantifier arguments, strand mode, or production lineage.
+
+decisions.py adds bionexus.s3_evidence_review.v1 alongside the existing Decision Artifact. Review JSON binds the complete canonical proposal digest and its scope. The Engine project loader recomputes proposals from the pinned source, excludes drafts and non-approvals from J-02, and refuses mismatched, stale or unauthorized approvals. An approved proposal requires an independent trusted_s3_reviews digest-to-reviewer mapping from the application caller. Project contents and reviewer names alone do not establish authority. The existing CLI gained no flags or commands and cannot supply this trust mapping. Existing direct claim loading is unchanged for studies outside the S3 path. Engine assessment uses existing J-02 adjudication and ranking, and verify-run checks S3 evidence and review receipt pins.
+
+**Independent validation.** The fixture test reads the exact pinned A3 (174 rows) and A6 (28 rows) GEO metadata tables and creates synthetic value tables on selected documented GSMs. It verifies reported RPKM and FPKM, separates A6 counts from FPKM, checks draft isolation and approved promotion, produces ranked questions with distinct unlock counts and an unresolved J-02 finding, and detects review receipt tampering. No original expression matrices, external records or real integration were used. The synthetic fixture's reviewer grants are test-only. This validates the scoped A3/A6 workflow, not scientific compatibility or an Owner stage acceptance receipt.
+
+Python 3.10.20 and pytest 9.2.0 ran independently, with fresh scratch, no test exclusions, and bytecode/cache writes disabled. The prior G-04 pass counts in the preceding record are historical for this change.
+
+    $p='C:\Users\ALFORS~1\AppData\Local\Temp\bionexus-t19-pytest-fb314af3b44b46df9a60194c0d33a4ed\Scripts\python.exe'
+    $env:PYTHONPATH=(Join-Path (Get-Location) src)
+    $d=Join-Path $env:TEMP ('s3_remaining_final_'+[guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $d
+    & $p -B -m pytest -p no:cacheprovider --basetemp "$d\s3" -q --tb=short tests/unit/test_s3_evidence.py tests/integration/test_s3_evidence_workflow.py
+    $files=Get-ChildItem tests/unit/test_engine_*.py,tests/unit/test_j02*.py,tests/unit/test_decisions.py,tests/unit/test_rule_activation_decisions.py,tests/unit/test_study_activation.py,tests/unit/test_rules.py,tests/unit/test_metadata.py,tests/unit/test_duplicates.py,tests/unit/test_fileio.py,tests/unit/test_provenance.py,tests/integration/test_intake.py,tests/unit/test_s3_evidence.py,tests/integration/test_s3_evidence_workflow.py | ForEach-Object FullName
+    & $p -B -m pytest -p no:cacheprovider --basetemp "$d\focused" -q --tb=short @files
+    & $p -B -m pytest -p no:cacheprovider --basetemp "$d\full" -q --tb=short
+
+Final results, all exit zero: S3 18 passed in 2.90s, combined focused 727 passed and 4 skipped in 36.13s, full configured suite 950 passed and 4 skipped in 52.15s. Initial fixture execution found an invalid synthetic namespace, corrected to ensembl_gene. Added malformed receipt checks confirmed duplicate keys and non-JSON numbers are reported as invalid; final rerun includes those checks.
+
+**Git and protected files.** HEAD remains 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0 on implementation/m1-intake. Existing decisions.py and project.py remain untracked from prior transfer. This phase adds evidence.py and two test files and appends this tracked record. No staging, commit, push, Claude workspace writes or rule changes. Verified unchanged SHA-256:
+
+- src/bionexus/metadata.py | 9f6315efa934a32f94171b5446e9ae1c12784bc4ac9ab0b6396a8407f631d7aa
+- tests/unit/test_metadata.py | 5a75d557292647ccf01adedfe469993f04c283804b0b25b72dfc809d1694a118
+- src/bionexus/rules_register.json | 737dd092e017fb1a86440c4b74442bb4ae48d3543a792d62e34aa57fe91f9c82
+- src/bionexus/cli.py | ab42c1f0eb00507bd0fbca2129288e79456ab78b94fb74bea0913a37a72ef6af
+
+Implementation/test file hashes:
+
+- src/bionexus/decisions.py | d54c9251645c1da4cc8bce41a9b67fb77d160294c7f994b580b09111408b5f49
+- src/bionexus/engine/project.py | 9a12664a41406cda5a19097d8541480d49b913f222c108d9ab0e5ca759f4734d
+- src/bionexus/engine/evidence.py | bae136e1af6d1fd6d03e1781cdc1f20d2a9e1f55c4e18a649fbf0e61d12ede54
+- tests/unit/test_s3_evidence.py | 4df3b84b4075d519dab04830244cdc4de68c6967bf177232f385c03bc99963ca
+- tests/integration/test_s3_evidence_workflow.py | 9586542706a6e8fb0fb14d7470bd41e2bbfdb7b1fe7ff30b7fc0bf107820045d
+
+## 2026-12-07 | S3 Evidence Proposal and Reviewer Approval acceptance
+
+The owner authorized the bounded GEO proposal, exact reviewer approval, J-02 claim handoff, and ranked question workflow. T1.7, rule versions, and the existing CLI surface are protected.
+
+- src/bionexus/engine/evidence.py binds the source artifact name and exact supporting GEO cells to each deterministic proposal. Supporting cells retain their field, column, GSM, and original text. The full extraction ledger preserves repeated, empty, and conflicting observations.
+- src/bionexus/engine/project.py records the proposal-specific observations alongside the broader extraction ledger. Drafts are unreviewed. The existing src/bionexus/decisions.py S3 verifier checks independently supplied reviewer authority and all proposal/scope bindings before the Engine hands a claim to J-02. Missing, rejected, unresolved, stale, and mismatched decisions leave the proposal excluded.
+- tests/unit/test_s3_evidence.py and tests/integration/test_s3_evidence_workflow.py verify exact bindings, deterministic replay, draft isolation, and actual J-02 handoff and rankings. A3 data_processing.2 covers 174 samples. A6 data_processing.4 and .5 cover 28 samples and preserve the distinct HTSeq count and Cufflinks FPKM statements. The fixture workflow leaves a fact open after review.
+
+Validation uses pinned metadata-only fixtures with synthetic matrix inputs. Reviewer authority depends on the caller's independent trusted_s3_reviews mapping. Missing producer provenance and sample-to-run links remain unresolved.
+
+### Independently executed tests
+
+Working directory D:\BioNexus. Python 3.10.20 and pytest 9.2.0 from C:\Users\ALFORS~1\AppData\Local\Temp\bionexus-t19-pytest-fb314af3b44b46df9a60194c0d33a4ed\Scripts\python.exe. PYTHONPATH was D:\BioNexus\src. Each invocation used python -B -m pytest -p no:cacheprovider --basetemp <fresh-temp-root>/<gate> -q --tb=short with these positional arguments. All exited zero.
+
+| Gate | Positional arguments | Observed result |
+|---|---|---|
+| S3 unit | tests/unit/test_s3_evidence.py | 10 passed |
+| S3 integration | tests/integration/test_s3_evidence_workflow.py | 10 passed |
+| J-02 and decisions | tests/unit/test_j02.py tests/unit/test_j02_e1.py tests/unit/test_decisions.py tests/unit/test_rule_activation_decisions.py tests/unit/test_study_activation.py tests/unit/test_rules.py | 185 passed, 1 skipped |
+| Engine | All tests/unit/test_engine_*.py paths, expanded before invocation | 122 passed |
+| Intake and T1.7 | tests/unit/test_metadata.py tests/unit/test_duplicates.py tests/unit/test_fileio.py tests/unit/test_provenance.py tests/integration/test_intake.py | 402 passed, 3 skipped |
+| Full configured suite | No positional arguments or exclusions | 952 passed, 4 skipped |
+
+The protected T1.7, registry, and CLI hashes matched the preflight values above. Branch implementation/m1-intake remained at 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0 with an empty staged diff. Tracked modifications remain BIONEXUS_RECORD.md, pyproject.toml, src/bionexus/cli.py, src/bionexus/rules_register.json, and tests/unit/test_rules.py. Only the record among those tracked files changed in this pass. Pre-existing untracked files remain in place. No commit or push occurred.
+
+Status: S3_ACCEPTANCE_PASS.
+
+## 2026-12-07 | S3 A3 aggregation evidence correction
+
+The aggregation pattern previously assigned RPKM to the A3 quantification approach. Summing exon read counts describes a gene-level aggregation operation. The operation alone leaves the final value space unresolved.
+
+Direct source inspection compared the local original GEO Series Matrix at data/raw/development/GSE54456/matrix/GSE54456_series_matrix.txt.gz (SHA-256 448078447d538a108182e68004f90da8582d0fc8d69eab5365975e6862b88965) with the pinned sample_metadata_from_series_matrix.tsv at data/derived/development/GSE54456 (SHA-256 0799496ec59383a77841dfa5f5b270614e21db5971c821d1afc6803e9ac38ada). Sample IDs and both relevant processing texts agreed exactly across 174 records.
+
+- !Sample_data_processing.2 describes RefSeq-based quantification by summing exon read counts and counting reads mapped to multiple exons of one gene only once.
+- !Sample_data_processing.3 explicitly describes gene or exon expression normalized to reads per kilobase per million mapped reads (RPKM). The Series record also lists GSE54456_RPKM_samples.txt.gz as a supplementary file. The public source is [GEO GSE54456](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE54456).
+
+The aggregation proposal in src/bionexus/engine/evidence.py retains the quantification_approach claim "Sum of exon read counts per gene" with value_space=None. The explicit RPKM normalization remains a separate proposal. The change updates the aggregation proposal hash, so any receipt for the earlier hash requires fresh review. The published metadata documents the stated method. Execution for individual matrix values and scientific compatibility remain outside this check.
+
+The unit regression in tests/unit/test_s3_evidence.py supplies the aggregation text alone and requires a single method proposal with no assigned value space. The fixture test in tests/integration/test_s3_evidence_workflow.py verifies separate A3 field provenance and preserves A3 library preparation and A6 HTSeq/FPKM assertions. Direct inspection of the pinned A6 metadata confirmed distinct fields .4 and .5 for all 28 samples.
+
+Current automated results were observed in this review. Earlier acceptance results above are historical. The initial focused invocation returned 21 setup errors because the parent of the pytest scratch directory did not exist. Creating a fresh parent resolved setup. From D:\BioNexus with the previously recorded venv interpreter as python, PYTHONPATH=D:\BioNexus\src and a fresh scratch root, the successful invocations were:
+
+- python -B -m pytest -p no:cacheprovider --basetemp <scratch>/focused -q --tb=short tests/unit/test_s3_evidence.py tests/integration/test_s3_evidence_workflow.py — 21 passed.
+- python -B -m pytest -p no:cacheprovider --basetemp <scratch>/full -q --tb=short — 953 passed, 4 skipped.
+
+Protected T1.7, Rule Registry, CLI, decisions.py and engine/project.py hashes matched the prior record. Branch implementation/m1-intake remains at 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0 with an empty staged diff. Existing working changes were preserved. No commit or push occurred.
+
+
+## 2026-12-07 | Owner decision BN-V1-20261207-E6-PROCEDURES
+
+The project owner approved the Scientific Evidence Checklist and Dataset-Pair Pre-screening Gate in the 2026-12-07 task instruction, following the E-6 investigation report in this conversation. BioNexus V1 adopts both as working procedures for research and evidence review.
+
+### A. Scientific Evidence Checklist
+
+Apply all ten domains to each exact matrix, the intended analysis, and the proposed pair. Record the source and exact record or file, evidence scope, verification status, uncertainty, and contradictions for each item. Distinguish **directly established facts**, **reproducible reference mappings**, **inferred relationships**, and **unresolved facts**. A direct producer statement is evidence of what the producer reported. Its applicability to a specific file still needs support.
+
+| Domain | Evidence and sufficiency | Insufficient on its own | Existing authority and disposition |
+|---|---|---|---|
+| 1. Exact input and V1 scope | Pin the released matrix and metadata, their representation, feature and sample axes, and selected samples. Use producer manifests, GEO file records, and file-level evidence for human bulk RNA-seq gene-level scope. | Study name, extension, apparent shape, or platform name. | G-01–G-03, M-01/M-02. Refuse out-of-scope inputs and request facts for uncertain scope or identity. |
+| 2. Producing annotation and assembly | Identify the quantification GTF/GFF or equivalent feature table through a producer manifest, original file, or uniquely identified official archive. Record exact release or export, track, assembly and applicable patch, and hash where available. Distinguish alignment and quantification resources when they differ. | RefSeq or UCSC label, genome build alone, a nearby release, or an alignment annotation with no quantification binding. | J-02 source annotation is conditional for P1/P2. Record applicability and impact, request obtainable facts, and reserve NOT_ASSESSABLE for the applicable case with no supported acquisition path. |
+| 3. Source features and row binding | Obtain original gene, transcript, or feature-group IDs and their binding to released rows from producer outputs, supplements, or a reproducible versioned export with pinned inputs. Account for relabeling, filtering, and collapsing. | Symbol or undocumented positional matching, a current alias table, or an unverified join key. | J-01 and required J-02 feature-level mapping evidence. Keep unbound rows unresolved and outside shared quantitative scope. |
+| 4. Gene-model comparison | Compare source-bound loci, contigs, strand, transcript sets, exon intervals, and feature grouping where relevant. Record equal definitions or differences, including split/merged models and alternate loci, and evaluate impact by purpose. | A common symbol, assembly family, canonical target, or coordinate overlap alone. | J-02 P2 and applicable P1 components. Preserve unresolved differences and use NEED_DECISION where evidence supports a judgment. N-04 remains deferred. |
+| 5. Mapping provenance and row accounting | Pin the reference release, mapping procedure, row ledgers, and scoped activation where required. Account once for every source row with its candidates, target, comparator, and reason. Preserve one-to-one, study-only, one-to-many, many-to-one, duplicate, ambiguous, and unmapped cases. | A symbol intersection, mapping percentage, MAPPED_SHARED label alone, or selecting the first candidate. | J-01/J-02, N-01–N-03 and N-05. List and exclude one-to-many cases from automatic mapping. Apply N-03 v0.2 only where authorized and evidenced. Preserve the presence ledger without zero-fill. |
+| 6. Quantification and value space | Use exact file documentation and producing methods or configuration. Establish approach, unit, aggregation, normalization, denominator, length treatment, feature universe, and relevant log/base/offset. Make aggregation and normalization separate claims. | Inferring RPKM from exon counts, counts from integers, TPM from column sums, or comparability from unit names. | J-02 P1 required approach and value calculation, applicable R and T rules. Request missing required facts. Record R-05 limits and evaluate their impact on the intended route separately. |
+| 7. Conditional measurement settings | Use production manifests, settings, logs, or sample/run records for relevant quantifier versions and flags, assignment and multimapping, read length, layout, strandedness, and library preparation. Verify scope, applicability, and impact independently. | Shared producer or workflow names, tool versions, presumed defaults, or project-wide averages applied to all samples. | J-02 P1 and approved E1/E2. Keep unknown applicability, missing settings, and contradictions explicit. E1 and E2 retain their approved limits. |
+| 8. Sample identity, production and design | Bind matrix columns to producer sample and specimen metadata. Where a claim relies on a run, bind the producing run(s) to the selected column and account for pooling. Document condition, tissue, donor overlap, and confounding for the intended analysis. | An accession relationship alone as proof of production, cross-study donor-name similarity, or inferred specimen/condition equivalence. | M-01–M-07, J-02 scope, J-03. Preserve uncertain links and design limitations. Request evidence where it can change the outcome. |
+| 9. Integrity, review and replay | Record source identifiers, retrieval dates, versions, hashes, scope, parameters, software versions, and exact review/decision binding. Preserve originals and make claims independently traceable. | A URL without a pin, a hash without producer provenance, draft evidence, or an approval for a different input or representation. | G-04, J-01, V-01/V-02, existing S3 review and scoped decisions. Exclude stale, mismatched, or unauthorized evidence from approved handoff. |
+| 10. Intended integration eligibility | Evaluate P1 and P2 separately, then the supported shared scope, permissible representation route, biological design, limitations, and applicable stage authorizations. | Successful identifier mapping, matching units, S3 acceptance, or a normal-looking matrix alone. | J-03/J-04/J-05, N-05 and applicable R/T and stage gates. Preserve outcome precedence and obtain any required authorization. |
+
+### B. Dataset-Pair Pre-screening Gate
+
+Complete the gate before detailed work on a new pair.
+
+1. Identify and pin the exact candidate matrix and metadata files for both studies and record V1 scope, selected cohort, representation, and intended comparison.
+2. Name a credible recovery path for both producing annotations and both row-to-feature bindings. Identify an accessible artifact or a specific archive/custodian and what it can supply.
+3. Check for file-scoped evidence of quantification, aggregation, normalization, value space, and required production and sample provenance. Identify a plausible route under the existing integration rules and stages before investing in retrieval or full assessment.
+4. Assign one research-triage disposition and record why, the missing artifact, the responsible recovery path if known, and the condition for reopening.
+
+| Disposition | Use |
+|---|---|
+| Candidate for a positive end-to-end demonstration | Both annotation and binding chains are credible and accessible, the intended value space and relevant provenance are supported, and an approved route is plausible. Formal assessment and authorization follow. |
+| Manual-review or incompatibility test only | The pair provides a reproducible case for an existing outcome. A missing or ambiguous fact can exercise manual review. An incompatibility case requires evidence of a blocker under the existing rules. |
+| Defer or stop investigation | Defer when a specific artifact or custodian could resolve the decisive gap. Stop pursuing the positive demo when no credible recovery route remains after a bounded search or the intended route is outside approved scope. |
+
+### C. Policy boundaries
+
+This approval adopts working procedures only. It does not create, modify, activate, or supersede a scientific acceptance rule, rule card, or decision. J-01–J-05, the G, R, and T rules, N-01–N-05, and E1/E2 retain their existing scope and status. The procedure sets no general tolerance for gene-model differences. A shared Ensembl target alone leaves quantified-feature equivalence unresolved. Research triage confers neither a compatibility verdict nor integration authorization.
+
+Use the existing decision routes and precedence. Obtainable missing facts or unresolved applicability go to NEED_FACT as applicable. Record temporary source inaccessibility distinctly. Use NOT_ASSESSABLE where the existing rule allows it and there is no supported acquisition path. Use NEED_DECISION for an evidence-supported judgment. Preserve J-04 outcome precedence and all applicable authorizations.
+
+### D. Motivating case and provenance
+
+**Owner-approved decision.** The approval in this task is for the checklist and research-triage gate.
+
+**Agent-reported E-6 findings.** The existing G1 crosswalk remains approved for its exact pinned A3 GSE54456 RPKM and A6 GSE67785 FPKM scope, with 18,860 shared Ensembl GRCh37 Release 75 primary targets. The approval does not extend to A6 counts. Exact producing annotation releases and source row-to-feature bindings remain unrecovered. Biological equivalence of the original quantified features remains unresolved. E-6 remains **Requires Manual Review**. The latest investigation reported no transformation, integration, or compatibility reassessment. Its final attempt to obtain NIHMS556360-supplement-01.pdf did not produce a verified copy, and the PDF contents remain unverified.
+
+**Documentation-task verification.** The sources linked below were located locally during this update. Evidence retrieval, biological claims, and historical workflows were not independently re-executed or revalidated in this documentation task. The pre-edit record prefix and Git state were checked after the append.
+
+- [Earlier E-6 investigation](D:/BioNexus_t19_work/artifacts/t19_e6_investigation/2026-12-04_E6_authoritative_gene_annotation_mapping.md)
+- [G1 mapping summary](D:/BioNexus_t19_work/artifacts/t19_g1_real_mapping_20261204/mapping_summary.json)
+- [Approved Rule Cards](D:/BioNexus_t19_work/BIONEXUS_V1_RULE_CARDS.md) and [owner addendum, section 29.6.14](D:/BioNexus_t19_work/BIONEXUS_RECORD_ADDENDUM_20261206_OWNER_APPROVAL.md)
+
+
+## 2026-12-07 | Verification note for BN-V1-20261207-E6-PROCEDURES
+
+**Protected T1.7.** Independently recomputed SHA-256 with Get-FileHash on the files in D:\BioNexus. src/bionexus/metadata.py = 9f6315efa934a32f94171b5446e9ae1c12784bc4ac9ab0b6396a8407f631d7aa. tests/unit/test_metadata.py = 5a75d557292647ccf01adedfe469993f04c283804b0b25b72dfc809d1694a118. Both match the recorded hashes.
+
+**Git provenance.** The 2026-11-26 one-ahead/unpushed state was owner-reported at the time. Current read-only Git checks show that f7d43e5ef92b91d6202bf8836e5d56aa310c52e0 follows cad84697ebcc3ee0f8e1f8fb6fd35ab99d31595b and is an ancestor of both HEADs. D:\BioNexus is the S3 checkout on implementation/m1-intake at 63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0, tracking local origin/implementation/m1-intake at 0 ahead and 0 behind. D:\BioNexus_t19_work is a separate checkout with its own Git common directory, on t1.9/dev-data-validation at 23f3ef8d8f335a3eb0053d3a2ea8cc5637ad7eaa with no upstream configured for that branch. Both repositories' local origin/implementation/m1-intake refs contain f7d43e5. The live remote and the exact checkout used for the 2026-11-26 commit were not independently established. The neighboring M1.5 fresh-verify and work checkouts were permission-denied.
+
+**S3 chronology and reviewer approval.** The earlier agent-recorded S3_ACCEPTANCE_PASS preceded the A3 correction. The subsequent 21 focused passes and 953 full-suite passes (4 skipped) are recorded test results, not a reviewer approval. Read-only recomputation with the current extractor gives corrected aggregation proposal SHA-256 377f504a2950a3e12258053d72b2427894c081cc65525a6ea6bc2e475bf14afd for the Windows synthetic fixture bindings. Binding study A3 to the original A3 RPKM matrix and pinned GEO TSV as both source and metadata instead gives 2918c803ccfee078604540a1249d0201479962797659f4aa5a7a0aad2a1c0e3f. Both are unreviewed proposals. No matching authorized reviewer receipt was verified in accessible persistent project artifacts. Receipt and authority for any actual assessment binding remain open. Prior hashes and synthetic approvals cannot authorize the corrected production proposal. No new S3 acceptance is recorded here.
+
+
+## 2026-12-07 | A3 S3 formal review and J-02 claim handoff
+
+### Reviewer authorization and separate receipts
+
+**Owner-authorized.** The Owner designated Antigravity for these two exact A3 GSM projection v1 proposals and authorized caller trust for the two receipt SHA-256-to-identity pairs below, conditional on independent verification. The reviewer identity identifies the decision maker. Receipt validity depends on the exact file bytes and proposal binding. Caller trust comes from the separate Owner authorization.
+
+**Antigravity-reported.** Antigravity recommended approval for both producer-reported methodology claims and issued separate receipts. Both receipts record reviewer `Antigravity`, status `approved`, and timestamp `2026-12-07T11:21:06Z`.
+
+| Proposal | Proposal SHA-256 | Receipt | Receipt SHA-256 |
+|---|---|---|---|
+| Exon-count aggregation, `quantification_approach`, `value_space: null` | `207c57a2a47899b7c0c257241fa99c17ee6e4cf7b9299b3a82bc09ea6b25cef0` | `artifacts/A3_S3_GSM_projection_v1/A3_aggregation_review_v1.json` | `a37a753d16457246e0398773cb906fe67111ee1f7e0f029b9b47b8518d2c4f8a` |
+| RPKM normalization, `gene_level_value_calculation_normalization`, `value_space: RPKM` | `d199cfc64c5718124d52677d901cd8d8554a019cbe759e74bd0f6d8285e1c813` | `artifacts/A3_S3_GSM_projection_v1/A3_RPKM_normalization_review_v1.json` | `3860d4e3c2ef086242dceaf4e5368f5ccdf8bf1ed126e5c0d460d5ca2900976d` |
+
+**Codex-reported independent receipt verification.** Both hashes recomputed from disk matched the Owner-authorized digests. Both complete bindings matched the saved proposals and recomputed extractor output, including all 174 ordered GSM sample IDs. The actual `verify_s3_review` rejected both receipts with empty trust and accepted both with exactly the two receipt digests above mapped to `Antigravity` in memory. No trust mapping was persisted. This verification applies to the GSM projection bindings above. The earlier note records the distinct original-file and fixture bindings.
+
+### Loader-only annotation and replay
+
+**Owner-authorized.** The Owner separately authorized a temporary project JSON and one `load_project` replay only. The declared Engine reference was the existing Ensembl GRCh37 Release 75 primary reference table, SHA-256 `aa58e7d3434efef28cee2a5501c79301914874cea8f6e5b152099ad83b070960`, used to satisfy the loader's pinned annotation requirement. The A3 producer reported RefSeq gene models on NCBI Build 37. The exact historical RefSeq release or export and original feature-to-row bindings remain unresolved. The Engine declaration leaves that production provenance gap open.
+
+**Codex-reported replay result.** The actual `load_project` call with the two authorized in-memory trust entries returned exactly these receipt-backed claims in the single A3 upload's `uploads[0].j02_claims`.
+
+| Claim key | Returned value | Citation | Missing fact key |
+|---|---|---|---|
+| `J02-P1:quantification_approach` | `Sum of exon read counts per gene` | `GEO series-matrix sample metadata: !Sample_data_processing.2` | `A3: verify quantification_approach` |
+| `J02-P1:gene_level_value_calculation_normalization` | `RPKM` | `GEO series-matrix sample metadata: !Sample_data_processing.3` | `A3: verify gene_level_value_calculation_normalization` |
+
+Both claims had receipt status `approved`, reviewer `Antigravity`, and review timestamp `2026-12-07T11:21:06Z`. Both returned `source_scope: A3 GEO samples; exact scope in proposal`, `source_level: sample metadata`, evidence SHA-256 `0799496ec59383a77841dfa5f5b270614e21db5971c821d1afc6803e9ac38ada`, `complete: true`, and `missing_route: need_fact`. Both retained the uncertainty `Source description does not verify the production execution.` The completeness field describes extracted evidence coverage. Production execution has not been independently reproduced or scientifically verified.
+
+### Scope, cleanup, and evidence attribution
+
+This milestone closes formal review and J-02 claim handoff for these two A3 proposals only. Raw-read reproduction, exact RefSeq release, counting software and parameters, RPKM denominators, and complete upstream execution remain unverified. A3/A6 comparability, compatibility, and integration eligibility remain outside this milestone. E-6 remains `requires_manual_review`. The replay ran no assessment, integration, validation, or export. It changed no scientific rules, registry entries, or acceptance criteria and granted no new S3 acceptance.
+
+**Codex-reported repository state during replay.** The temporary `A3_S3_review_project_v1.json` was removed after replay, the scratch output path was never created, and no trust mapping or registry was persisted. Before/after Git status, tracked diffs, and untracked path inventory matched on `implementation/m1-intake` at `63df4c0e19865d9c3f1c76c02bb0cfc2e47484f0`. There were five pre-existing tracked modifications, 60 untracked status entries, and nothing staged. No commit or push occurred. These are Codex's checks from the earlier verification and replay, as reported in the conversation. This documentation update did not rerun them or independently reverify the prior replay snapshots.
+
+
+
+## 2026-12-07 | V1 Autonomous Takeover & Release Completion
+
+**Autonomous completion summary (branch `implementation/m1-intake`).** Following full project takeover authorization, all remaining V1 user-facing components, end-to-end packaging, documentation, and verification were completed without altering protected T1.7 metadata/duplicate modules or test fixtures.
+
+### Verified Baseline & Decisions Made
+- **Protected T1.7 & fixtures untouched:** `src/bionexus/metadata.py`, `src/bionexus/duplicates.py`, `tests/unit/test_metadata.py`, `tests/unit/test_duplicates.py`, and `tests/integration/fixtures/` were preserved unmodified.
+- **Zero extra runtime dependencies:** `src/bionexus/web.py` and `src/bionexus/engine/export.py` were implemented strictly on Python standard library modules (`http.server`, `zipfile`, `html`, `json`, `hashlib`, `tempfile`, `os`, `urllib.parse`), preserving the `pandas` + `numpy` dependency footprint in `pyproject.toml`.
+- **Full CLI exposure with fail-closed real-data guard preserved:** `src/bionexus/cli.py` now wires every command in `bionexus.engine.cli_commands.COMMANDS` (`integrate`, `assess`, `verify-run`, `report-html`, `export`, `verify-bundle`) plus `ui`, and `pyproject.toml` exposes the `[project.scripts]` console entrypoint `bionexus = "bionexus.cli:main"`. `tests/unit/test_engine_project.py::test_product_cli_exposes_only_scoped_engine_commands` was updated to assert the full V1 subcommand set (`{intake,integrate,assess,verify-run,report-html,export,verify-bundle,ui}`), while preserving all 30+ engine & authorization guard tests (`test_real_data_integration_requires_owner_authorization` still enforces `EXIT_UNAUTHORIZED = 4` without `--owner-authorization`).
+
+### Newly Implemented Components & Tests
+- `src/bionexus/engine/export.py`: Implemented `ExportError`, `render_html(run_dir)`, `export_bundle(run_dir, out_path)`, and `verify_bundle(bundle_path)` (fail-closed `verify_run` prerequisite, strict `html.escape` XSS protection, overwrite & inside-run-dir refusals, atomic temp-file + `os.replace` ZIP writing, `bionexus.export_bundle.v1` SHA-256 manifest, archive path-traversal/symlink checks).
+- `src/bionexus/web.py`: Implemented `BioNexusWebService`, `build_v1_demo_workspace`, `create_server`, and `serve` providing a local interactive Web UI & JSON API wired directly to `run_intake`, `run_project` (`assess` / `integrate`), `verify_run`, `render_html`, `export_bundle`, and `verify_bundle`.
+- `scripts/run_demo.py`: Implemented reproducible end-to-end synthetic demonstration exercising M1 intake (in-scope vs out-of-scope mouse refusal), `assess`, `integrate`, all four J-04 compatibility outcomes (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`), V-01 validation, `verify-run`, HTML report generation, verified ZIP export, `verify-bundle`, and before/after SHA-256 input immutability checks.
+- `README.md`: Complete V1 documentation covering scope, installation, CLI reference, Web UI workflow, demo walkthrough, exit codes, and known limitations.
+- Added automated test coverage in `tests/unit/test_engine_export.py` (5 tests), `tests/unit/test_cli_v1.py` (2 tests), `tests/integration/test_web_ui.py` (2 tests), and `tests/integration/test_demo_e2e.py` (1 test).
+
+### Observed Verification Results
+- **Full pytest suite (`PYTHONPATH=D:\BioNexus\src`, `pytest -q -rs -p no:cacheprovider`):** **963 passed, 4 skipped, 0 failed** (55.06s). The 4 skips are expected Windows platform skips (POSIX `chmod 000` checks at `tests/integration/test_intake.py:452,1277`; Windows `WinError 1314` symlink checks at `tests/integration/test_intake.py:1266` and `tests/unit/test_study_activation.py:393`).
+- **End-to-end demo (`python -B scripts/run_demo.py`):** Exited 0; verified all four compatibility states, M1 out-of-scope mouse `incompatible` refusal, `G1` integration (9 samples × 35 shared genes, V-01 PASS), `verify-run` PASS (14 outputs), `verify-bundle` PASS (16 members checked + `bundle_manifest.json`), and 27/27 inputs verified SHA-256 unchanged.
+- **M1 AC8 coverage gate (`python -B scripts/coverage_report.py`):** Exited 0; `AC8 overall: PASS`.
