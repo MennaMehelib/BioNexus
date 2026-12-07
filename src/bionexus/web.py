@@ -597,13 +597,11 @@ class BioNexusWebService:
             run_id = f"run_{uuid.uuid4().hex[:8]}"
             proj_path = sdir / "runs" / f"{run_id}_project.json"
             out_dir = sdir / "runs" / run_id
-            offset_key = "offset_c_P" if space == "SP-P" else "offset_c_T"
             proj_doc = {
                 "schema": "bionexus.project.v1",
                 "data_class": data_class,
                 "mode": mode,
                 "space": space,
-                offset_key: float(offset_c),
                 "annotation": {
                     "path": ann["path"],
                     "release": ann["release"],
@@ -613,6 +611,9 @@ class BioNexusWebService:
                 },
                 "studies": project_studies,
             }
+            if space in {"SP-T", "SP-P"}:
+                offset_key = "offset_c_P" if space == "SP-P" else "offset_c_T"
+                proj_doc[offset_key] = float(offset_c)
             proj_path.write_text(json.dumps(proj_doc, indent=2), encoding="utf-8")
 
             try:
@@ -893,7 +894,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             <option value="TPM">TPM (R4)</option>
             <option value="RPKM">RPKM (R5)</option>
             <option value="FPKM">FPKM (R5)</option>
-            <option value="counts">counts (R1 - SP-P only)</option>
+            <option value="counts">counts (R1 - SP-C or SP-P)</option>
             <option value="CPM">CPM (R3 - SP-P only)</option>
           </select>
         </div>
@@ -924,6 +925,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           <select id="runSpace">
             <option value="SP-T">SP-T (TPM log2 space)</option>
             <option value="SP-P">SP-P (CPM log2 space)</option>
+            <option value="SP-C">SP-C (Raw integer counts, uncorrected)</option>
           </select>
         </div>
         <div>

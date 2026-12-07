@@ -145,7 +145,7 @@ def test_missing_quantifier_family_excludes_r5_study(fx, tmp_path):
 @pytest.mark.parametrize("mutate,match", [
     (lambda d: d.update(unknown_key=1), "unknown key"),
     (lambda d: d.update(schema="other"), "schema"),
-    (lambda d: d.update(space="SP-C"), "SP-C is not implemented"),
+    (lambda d: d.update(space="SP-X"), "must be 'SP-T', 'SP-P', or 'SP-C'"),
     (lambda d: d.update(space="SP-P"), "offset_c_T does not apply to SP-P"),
     (lambda d: d["studies"][0]["matrix"].update(sha256="0" * 64), "SHA-256 mismatch"),
     (lambda d: d["studies"][0].update(study_id="S:1"), "study_id"),

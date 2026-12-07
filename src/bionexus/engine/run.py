@@ -23,17 +23,20 @@ from .integrate import (
     study_condition_structure,
 )
 from .model import PinnedAnnotation, StudyUpload
-from .parse import ParseError, read_matrix
+from .parse import ParseError, read_integer_matrix, read_matrix
+from .spc import prepare_spc_study
 from .spp import prepare_spp_study
 from .spt import prepare_spt_study
 
-PREPARE = {"SP-T": prepare_spt_study, "SP-P": prepare_spp_study}
+PREPARE = {"SP-T": prepare_spt_study, "SP-P": prepare_spp_study, "SP-C": prepare_spc_study}
 
 
 def _sample_count(run) -> int:
     if run.sample_ledger:
         return len(run.sample_ledger)
     try:
+        if run.space == "SP-C":
+            return read_integer_matrix(run.upload.matrix_path, allow_na=True).n_samples
         return len(read_matrix(run.upload.matrix_path).sample_ids)
     except (ParseError, OSError):
         return 0
@@ -81,7 +84,7 @@ def run_space_project(uploads: list[StudyUpload], annotation: PinnedAnnotation,
                       integrate: bool = True, extra_manifest: dict | None = None) -> dict:
     """Run one space. ``integrate=False`` (assess mode) stops before any matrix is built."""
     if space not in PREPARE:
-        raise ValueError(f"space must be one of {sorted(PREPARE)} (SP-C is not implemented)")
+        raise ValueError(f"space must be one of {sorted(PREPARE)}")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if len({u.study_id for u in uploads}) != len(uploads):
@@ -159,7 +162,10 @@ def run_space_project(uploads: list[StudyUpload], annotation: PinnedAnnotation,
 
     summary = {
         "mode": "integrate" if integrate else "assess",
-        "space": space, SPACE_VALUE[space][1]: offset,
+        "space": space,
+        **({SPACE_VALUE[space][1]: offset}
+           if SPACE_VALUE[space][1] is not None
+           else {"transformation": "uncorrected_raw_integer_counts"}),
         "planned_groups": [{"group_id": g["group_id"], "studies": g["studies"],
                             "samples": g["samples"], "shared_genes": g["shared_genes"],
                             "j01_grades": g.get("j01_grades")}
@@ -202,10 +208,12 @@ def _report(summary, runs, pairs, plan, groups, failures, questions) -> str:
     value_label, offset_key, standing = SPACE_VALUE[space]
     title = (f"BioNexus integration report ({space})" if summary["mode"] == "integrate"
              else f"BioNexus compatibility assessment ({space}; assess mode: no matrix built)")
-    lines = [f"# {title}", "",
-             f"Space: {space} = {value_label}, {offset_key[len('offset_'):]} = "
-             f"{summary[offset_key]}", "",
-             "## Outcome", ""]
+    space_line = (
+        f"Space: {space} = {value_label}, {offset_key[len('offset_'):]} = {summary[offset_key]}"
+        if offset_key is not None
+        else f"Space: {space} = {value_label} (no library-size closure or log offset)"
+    )
+    lines = [f"# {title}", "", space_line, "", "## Outcome", ""]
     if groups:
         for g in groups:
             g_j01 = g.get("j01_grades") or {}

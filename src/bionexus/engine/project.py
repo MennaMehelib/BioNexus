@@ -259,15 +259,23 @@ def load_project(project_path: Path, out_dir: Path, *,
     if doc.get("mode", "integrate") not in {"integrate", "assess"}:
         raise ProjectError("project.mode must be 'integrate' or 'assess'")
     space = doc.get("space", "SP-T")
-    if space not in {"SP-T", "SP-P"}:
-        raise ProjectError("project.space must be 'SP-T' or 'SP-P' (SP-C is not implemented)")
-    offset_key = {"SP-T": "offset_c_T", "SP-P": "offset_c_P"}[space]
-    other_key = {"SP-T": "offset_c_P", "SP-P": "offset_c_T"}[space]
-    if other_key in doc:
-        raise ProjectError(f"project.{other_key} does not apply to {space}; use {offset_key} (D4)")
-    offset = doc.get(offset_key, 1.0)
-    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not offset > 0:
-        raise ProjectError(f"project.{offset_key} must be a positive number")
+    if space not in {"SP-T", "SP-P", "SP-C"}:
+        raise ProjectError("project.space must be 'SP-T', 'SP-P', or 'SP-C'")
+    if space == "SP-C":
+        for bad_offset in ("offset_c_T", "offset_c_P"):
+            if bad_offset in doc:
+                raise ProjectError(
+                    f"project.{bad_offset} does not apply to SP-C (uncorrected raw integer counts are unlogged)"
+                )
+        offset = 1.0
+    else:
+        offset_key = {"SP-T": "offset_c_T", "SP-P": "offset_c_P"}[space]
+        other_key = {"SP-T": "offset_c_P", "SP-P": "offset_c_T"}[space]
+        if other_key in doc:
+            raise ProjectError(f"project.{other_key} does not apply to {space}; use {offset_key} (D4)")
+        offset = doc.get(offset_key, 1.0)
+        if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not offset > 0:
+            raise ProjectError(f"project.{offset_key} must be a positive number")
     base = project_path.parent
     ann = doc.get("annotation")
     _keys(ann, _ANN_KEYS, "annotation")

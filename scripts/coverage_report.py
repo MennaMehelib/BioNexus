@@ -73,16 +73,31 @@ def collect_coverage(
                 "status": "not_scheduled_in_M1",
             }
 
+    v1_all_accept_m1 = {}
+    v1_failing = []
+    for rid in accept_m1_ids:
+        p = counts[(rid, "P")]
+        n = counts[(rid, "N")]
+        e = counts[(rid, "E")]
+        ok = p >= 1 and n >= 1 and e >= 1
+        v1_all_accept_m1[rid] = {"P": p, "N": n, "E": e, "pass": ok}
+        if not ok:
+            v1_failing.append(rid)
+
     return {
         "m1_implemented": m1_implemented,
         "not_scheduled_in_M1": not_scheduled,
         "ac8_pass": len(failing) == 0,
         "failing_rules": failing,
+        "v1_all_accept_m1": v1_all_accept_m1,
+        "v1_accept_m1_count": len(accept_m1_ids),
+        "v1_accept_m1_pass": len(v1_failing) == 0,
+        "v1_accept_m1_failing": v1_failing,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="BioNexus M1 rule P/N/E test coverage report")
+    parser = argparse.ArgumentParser(description="BioNexus M1 & V1 ACCEPT_M1 rule P/N/E test coverage report")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     args = parser.parse_args(argv)
 
@@ -95,14 +110,18 @@ def main(argv: list[str] | None = None) -> int:
         for rid, entry in report["m1_implemented"].items():
             status = "PASS" if entry["ac8_pass"] else "FAIL"
             print(f"{rid:<6} {entry['P']:>4} {entry['N']:>4} {entry['E']:>4}  {status}")
-        print("\nACCEPT_M1 rules not scheduled in M1 (M2-M4):")
-        for rid, entry in report["not_scheduled_in_M1"].items():
-            print(
-                f"{rid:<6} {entry['P']:>4} {entry['N']:>4} {entry['E']:>4}  {entry['status']}"
-            )
-        print(f"\nAC8 overall: {'PASS' if report['ac8_pass'] else 'FAIL'}")
+        print("\nPost-M1 / All 25 ACCEPT_M1 rules (V1 requires P>=1, N>=1, E>=1 for all 25):")
+        print(f"{'Rule':<6} {'P':>4} {'N':>4} {'E':>4}  Status")
+        for rid, entry in report["v1_all_accept_m1"].items():
+            status = "PASS" if entry["pass"] else "FAIL"
+            print(f"{rid:<6} {entry['P']:>4} {entry['N']:>4} {entry['E']:>4}  {status}")
+        print(f"\nAC8 overall (15 M1 rules): {'PASS' if report['ac8_pass'] else 'FAIL'}")
+        print(
+            f"V1 ACCEPT_M1 overall ({report['v1_accept_m1_count']} rules): "
+            f"{'PASS' if report['v1_accept_m1_pass'] else 'FAIL'}"
+        )
 
-    return 0 if report["ac8_pass"] else 1
+    return 0 if (report["ac8_pass"] and report["v1_accept_m1_pass"]) else 1
 
 
 if __name__ == "__main__":

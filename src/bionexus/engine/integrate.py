@@ -19,7 +19,7 @@ from ..records import Outcome
 from ..transforms import offset_sensitivity
 from ._num import close_column, column_total, log2_offset, sum_rows
 from .model import Exclusion, StudyRun
-from .parse import read_matrix, write_matrix
+from .parse import INT64_MAX, exact_int64_sum, read_integer_matrix, read_matrix, write_integer_matrix, write_matrix
 
 TPM_TOTAL = 1_000_000.0
 STANDING_LIMITATIONS = (
@@ -48,19 +48,34 @@ SPP_STANDING_LIMITATIONS = (
     "Validation status: E-UNIV (closure) and E-OFFSET (c_P) experiments and Set B validation "
     "are pending; results are development outputs.",
 )
+SPC_STANDING_LIMITATIONS = (
+    "Transformations aligned study universe and identifiers only; they do not establish biological "
+    "comparability (J-02/J-03 records state what was assessed).",
+    "SP-C outputs uncorrected exact non-negative raw integer counts (R1); no library-size closure, "
+    "scaling, normalization, gene-length adjustment, or log transformation is applied.",
+    "Downstream statistical modeling must account for library depth and batch covariates; "
+    "no joint statistical inference was run (J-03).",
+    "Batch correction not applied: B-03/B-04 remain disabled until E-BATCH and Set B pass "
+    "(ComBat-seq remains disabled in V1).",
+    "Validation status: E-UNIV and Set B validation are pending; SP-C values are exact "
+    "unmodified source integer counts over shared canonical genes.",
+)
 SPACE_VALUE = {"SP-T": ("log2(TPM + c_T)", "offset_c_T", STANDING_LIMITATIONS),
-               "SP-P": ("log2(CPM + c_P)", "offset_c_P", SPP_STANDING_LIMITATIONS)}
+               "SP-P": ("log2(CPM + c_P)", "offset_c_P", SPP_STANDING_LIMITATIONS),
+               "SP-C": ("uncorrected raw integer counts", None, SPC_STANDING_LIMITATIONS)}
 
 
 def group_space(studies: list[str], runs: dict[str, StudyRun]) -> str:
-    """J-01: one space per group. An all-R1 group belongs to SP-C (not implemented)."""
+    """J-01: one space per group. All-R1 counts belong to SP-C when run in SP-C."""
     spaces = {runs[s].space for s in studies}
     if len(spaces) != 1:
         raise GroupError(f"studies are prepared in different spaces {sorted(spaces)} (J-01)")
     space = spaces.pop()
     if space == "SP-P" and all(runs[s].representation_class == "R1" for s in studies):
         raise GroupError("every study in the group is R1 counts: the group belongs to SP-C "
-                         "(not implemented); SP-P is for groups with an R2 or R3 member")
+                         "(run with space='SP-C'); SP-P is for groups with an R2 or R3 member")
+    if space == "SP-C" and any(runs[s].representation_class != "R1" for s in studies):
+        raise GroupError("SP-C only integrates uncorrected R1 raw integer count studies (J-01)")
     return space
 
 
@@ -74,8 +89,7 @@ def _check_offset(offset: float) -> float:
 
 
 def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
-    """Pure computation: returns (log matrix, linear matrix, presence, ledger, exclusions)."""
-    offset = _check_offset(offset)
+    """Pure computation: returns (primary matrix, linear matrix, presence, ledger, exclusions)."""
     if len(studies) < 2:
         raise GroupError("integration needs at least two studies")
     for s in studies:
@@ -83,7 +97,9 @@ def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
             raise GroupError(f"{s} is not an admitted study run")
     if len({runs[s].annotation.sha256 for s in studies}) != 1:
         raise GroupError("studies use different pinned annotations (J-01)")
-    group_space(studies, runs)
+    space = group_space(studies, runs)
+    if space != "SP-C":
+        offset = _check_offset(offset)
     tissues = set.intersection(*(runs[s].tissues() for s in studies))
     if not tissues:
         raise GroupError("no tissue shared by every study in the group")
@@ -114,11 +130,20 @@ def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
         if not keep:
             raise GroupError(f"{s} has no sample of the group's common tissue")
         block = run.linear_tpm.loc[shared, keep].copy()
+        if space == "SP-C":
+            arr_b = block.to_numpy(copy=False)
+            if arr_b.dtype == np.bool_ or not np.issubdtype(arr_b.dtype, np.integer):
+                raise GroupError(f"{s} linear matrix is not exact integer dtype for SP-C")
+            block = block.astype(np.int64, copy=False)
         block.columns = [f"{s}:{smp}" for smp in keep]
         blocks.append(block)
     linear = pd.concat(blocks, axis=1, verify_integrity=True)
-    logged = pd.DataFrame(log2_offset(linear.to_numpy(dtype=np.float64), offset),
-                          index=linear.index, columns=linear.columns)
+    if space == "SP-C":
+        linear = linear.astype(np.int64, copy=False)
+        logged = linear
+    else:
+        logged = pd.DataFrame(log2_offset(linear.to_numpy(dtype=np.float64), offset),
+                              index=linear.index, columns=linear.columns)
     union = sorted(set().union(*(runs[s].genes for s in studies)))
     presence = pd.DataFrame({s: [g in runs[s].genes for g in union] for s in studies},
                             index=union)
@@ -132,12 +157,56 @@ def recompute_from_sources(studies: list[str], runs: dict[str, StudyRun], offset
 
     Independent of the in-memory matrices: re-reads each source, checks its hash,
     re-maps identifiers, re-applies the recorded closure and N-03 decisions.
-    Returns (linear TPM or CPM, log2(value + c)); both spaces close to 1e6.
+    Returns (linear TPM/CPM/raw counts, log2(value + c) or exact raw counts for SP-C).
     """
     from .mapping import map_ids
 
-    lin = np.empty((len(genes), len(columns)), dtype=np.float64)
+    space = runs[studies[0]].space if studies else "SP-T"
     col_pos = {c: k for k, c in enumerate(columns)}
+    if space == "SP-C":
+        lin_int = np.empty((len(genes), len(columns)), dtype=np.int64)
+        for s in studies:
+            run = runs[s]
+            if sha256_file(run.upload.matrix_path) != run.matrix_sha256:
+                raise AssertionError(f"V-01: {s} source matrix changed since preparation")
+            parsed = read_integer_matrix(run.upload.matrix_path, allow_na=bool(run.na_row_positions))
+            na_rows = set(run.na_row_positions)
+            all_labels = [str(g) for g in parsed.frame.index]
+            all_samples = [str(c) for c in parsed.frame.columns]
+            keep = [i for i in range(len(all_labels)) if i not in na_rows]
+            labels = [all_labels[i] for i in keep]
+            raw = parsed.frame.to_numpy(dtype=np.int64, copy=False)[keep]
+            mapping = map_ids(labels, run.annotation, run.upload.id_namespace).mapping
+            sources: dict[str, list[int]] = {}
+            for i, lbl in enumerate(labels):
+                if lbl in mapping:
+                    sources.setdefault(mapping[lbl], []).append(i)
+            closure = {c["sample"]: c for c in run.closure}
+            n03 = {d["gene"]: d for d in run.n03_decisions}
+            for column in [c for c in columns if c.startswith(f"{s}:")]:
+                sample = column[len(s) + 1:]
+                col = raw[:, all_samples.index(sample)]
+                total = exact_int64_sum(col)
+                if total != int(closure[sample]["original_sum"]):
+                    raise AssertionError(f"V-01: {column} integer total differs from the run record")
+                for g_pos, gene in enumerate(genes):
+                    idx = sources[gene]
+                    if len(idx) == 1:
+                        value = int(col[idx[0]])
+                    else:
+                        decision = n03[gene]
+                        if decision["step"] in (1, 2):
+                            value = int(col[idx[[labels[i] for i in idx].index(decision["kept_row"])]])
+                        elif decision["step"] == 3:
+                            value = exact_int64_sum(col[idx])
+                        else:
+                            raise AssertionError(f"V-01: {gene} was N-03 step 4 but is integrated")
+                    if value < 0 or value > INT64_MAX:
+                        raise AssertionError(f"V-01: {gene}/{column} exceeds non-negative int64 range")
+                    lin_int[g_pos, col_pos[column]] = value
+        return lin_int, lin_int
+
+    lin = np.empty((len(genes), len(columns)), dtype=np.float64)
     for s in studies:
         run = runs[s]
         if sha256_file(run.upload.matrix_path) != run.matrix_sha256:
@@ -510,6 +579,8 @@ def build_j03_limitations(
         add("L4", "T-02", "Cross-study TPM comparisons carry scale-only harmonization limits (Zhao et al. 2020)")
     elif target_space == "SP-P":
         add("L4", "T-01", "SP-P count proportions do not adjust for gene length or carry over TMM/DESeq2/UQ composition factors (D6)")
+    elif target_space == "SP-C":
+        add("L4", "T-07", "SP-C integrates uncorrected raw integer counts without library-size normalization, gene-length adjustment, or batch correction")
 
     # L5: Metadata / tissue-evidence projection nuances
     for r in records:
@@ -526,7 +597,10 @@ def build_j03_limitations(
 
     # L6: Uncorrected batch & development validation status
     add("L6", "B-03/B-04", "Batch correction not applied: B-03/B-04 remain disabled until E-BATCH and Set B pass")
-    add("L6", "J-03", f"Validation status: E-UNIV, E-OFFSET ({target_space}), and Set B validation pending; no joint statistical inference run")
+    if target_space == "SP-C":
+        add("L6", "J-03", "Validation status: E-UNIV and Set B validation pending; SP-C values are uncorrected integer counts and no joint statistical inference was run")
+    else:
+        add("L6", "J-03", f"Validation status: E-UNIV, E-OFFSET ({target_space}), and Set B validation pending; no joint statistical inference run")
 
     # Deterministic deduplication and sorting
     seen: set[tuple[str, str, str, str]] = set()
@@ -625,42 +699,75 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     studies = list(group["studies"])
-    offset = _check_offset(offset)
-    logged, linear, presence, ledger, exclusions = build_group(studies, runs, offset)
     space = group_space(studies, runs)
+    if space != "SP-C":
+        offset = _check_offset(offset)
+    logged, linear, presence, ledger, exclusions = build_group(studies, runs, offset)
     value_label, offset_key, standing = SPACE_VALUE[space]
 
     donor_overlap = assess_donor_overlap(ledger)
     matrix_path = out_dir / "integrated_matrix.tsv"
-    write_matrix(logged, matrix_path)
+    if space == "SP-C":
+        write_integer_matrix(linear, matrix_path)
+    else:
+        write_matrix(logged, matrix_path)
     presence.to_csv(out_dir / "presence_table.tsv", sep="\t", lineterminator="\n")
     _write_tsv(ledger, out_dir / "sample_ledger.tsv",
                ["study", "sample", "column", "tissue", "condition", "tissue_original",
                 "condition_original", "donor_id", "shared_donor", "status", "reason"])
     _write_tsv([e.to_dict() for e in exclusions], out_dir / "group_exclusions.tsv",
                ["level", "study", "item", "rule_id", "outcome", "reason", "unlock"])
-    sensitivity = offset_sensitivity(linear)
+    if space == "SP-C":
+        sensitivity = {
+            "rule_id": "T-03",
+            "applicable": False,
+            "space": "SP-C",
+            "note": "Log offset sensitivity does not apply to SP-C uncorrected raw integer counts",
+        }
+    else:
+        sensitivity = offset_sensitivity(linear)
     (out_dir / "offset_sensitivity.json").write_text(
         json.dumps(sensitivity, indent=2, sort_keys=True), encoding="utf-8")
 
     # V-01 checks.
     genes, columns = list(logged.index), list(logged.columns)
     re_linear, recomputed = recompute_from_sources(studies, runs, offset, genes, columns)
-    reread = read_matrix(matrix_path)
-    checks = {
-        "dimensions": list(logged.shape),
-        "unique_gene_ids": logged.index.is_unique,
-        "unique_columns": logged.columns.is_unique,
-        "genes_sorted": genes == sorted(genes),
-        "all_finite": bool(np.isfinite(logged.to_numpy()).all()),
-        "no_value_below_log2_c": bool((logged.to_numpy() >= np.log2(offset)).all()),
-        "presence_consistent": bool(presence.loc[genes].all(axis=None)),
-        "exact_linear_recomputation_from_sources": bool(np.array_equal(re_linear, linear.to_numpy())),
-        "exact_recomputation_from_sources": bool(np.array_equal(recomputed, logged.to_numpy())),
-        "written_file_round_trip_exact": bool(
-            list(reread.row_labels) == genes and list(reread.sample_ids) == columns
-            and np.array_equal(reread.values, logged.to_numpy())),
-    }
+    if space == "SP-C":
+        reread_int = read_integer_matrix(matrix_path, allow_na=False)
+        lin_arr = linear.to_numpy(dtype=np.int64, copy=False)
+        reread_arr = reread_int.frame.to_numpy(dtype=np.int64, copy=False)
+        checks = {
+            "dimensions": list(linear.shape),
+            "unique_gene_ids": linear.index.is_unique,
+            "unique_columns": linear.columns.is_unique,
+            "genes_sorted": genes == sorted(genes),
+            "non_negative_int64": bool(lin_arr.dtype == np.int64 and (lin_arr >= 0).all()),
+            "exact_int64_dtype": bool(re_linear.dtype == np.int64 and reread_arr.dtype == np.int64),
+            "presence_consistent": bool(presence.loc[genes].all(axis=None)),
+            "exact_linear_recomputation_from_sources": bool(np.array_equal(re_linear, lin_arr)),
+            "exact_recomputation_from_sources": bool(np.array_equal(recomputed, lin_arr)),
+            "written_file_round_trip_exact": bool(
+                list(reread_int.frame.index) == genes
+                and list(reread_int.frame.columns) == columns
+                and np.array_equal(reread_arr, lin_arr)
+            ),
+        }
+    else:
+        reread = read_matrix(matrix_path)
+        checks = {
+            "dimensions": list(logged.shape),
+            "unique_gene_ids": logged.index.is_unique,
+            "unique_columns": logged.columns.is_unique,
+            "genes_sorted": genes == sorted(genes),
+            "all_finite": bool(np.isfinite(logged.to_numpy()).all()),
+            "no_value_below_log2_c": bool((logged.to_numpy() >= np.log2(offset)).all()),
+            "presence_consistent": bool(presence.loc[genes].all(axis=None)),
+            "exact_linear_recomputation_from_sources": bool(np.array_equal(re_linear, linear.to_numpy())),
+            "exact_recomputation_from_sources": bool(np.array_equal(recomputed, logged.to_numpy())),
+            "written_file_round_trip_exact": bool(
+                list(reread.row_labels) == genes and list(reread.sample_ids) == columns
+                and np.array_equal(reread.values, logged.to_numpy())),
+        }
     passed = all(v for k, v in checks.items() if k != "dimensions")
     (out_dir / "validation.json").write_text(json.dumps(
         {"rule_id": "V-01", "rule_version": rule_versions.rule_version("V-01"),
@@ -711,7 +818,8 @@ def integrate_group(group: dict, runs: dict[str, StudyRun], offset: float,
     outputs = sorted(p.name for p in out_dir.iterdir() if p.name != "manifest.json")
     manifest = {
         "group_id": group.get("group_id"), "role": group.get("role"), "space": space,
-        "value": value_label, offset_key: offset, "base": 2,
+        "value": value_label,
+        **({offset_key: offset, "base": 2} if offset_key is not None else {"base": None}),
         "studies": studies, "common_tissues": group.get("common_tissues"),
         "study_condition_structure": structure,
         "donor_overlap": donor_overlap,

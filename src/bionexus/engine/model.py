@@ -20,6 +20,8 @@ T02_V02_REPRESENTATIONS = {"FPKM-UQ"}
 # R3 only for one scalar per sample times counts; anything else is refused (D6, T-07).
 SPP_REPRESENTATIONS = {"counts": "R1", "estimated_counts": "R2",
                        "CPM": "R3", "TMM": "R3", "DESeq2": "R3", "UQ": "R3"}
+# Declared representation -> class admissible to SP-C (uncorrected raw integer counts).
+SPC_REPRESENTATIONS = {"counts": "R1"}
 # Normalized-count methods that are NOT one scalar per sample (D6): refused with a request.
 SPP_REFUSED_METHODS = {"quantile", "gene_specific", "RUV", "ComBat", "ComBat-seq",
                        "VST", "rlog"}

@@ -14,7 +14,8 @@ BioNexus V1 evaluates whether heterogeneous bulk RNA-seq gene-level datasets and
 - **Integration Spaces:**
   - `SP-T` (`log2(TPM + c_T)`): admits `TPM` (R4) and length-normalized `RPKM` / `FPKM` (R5; `FPKM-UQ` gated by rule register `T-02 >= 0.2`)
   - `SP-P` (`log2(CPM + c_P)`): admits raw integer `counts` (R1), `estimated_counts` (R2), and single-scalar-per-sample linear count normalizations `CPM` / `TMM` / `DESeq2` / `UQ` (R3)
-- **Out of Scope (refused fail-closed):** FASTQ / raw reads, single-cell RNA-seq, miRNA/non-coding specialized assays, cross-species integration, clinical prediction, AI-generated scientific decisions, transcript/isoform-level integration, differential expression / enrichment analysis, and `SP-C` ComBat-seq execution.
+  - `SP-C` (`uncorrected raw integer counts`): admits exact non-negative `int64` `counts` (`R1`) parsed directly from original text tokens without float64 coercion, scaling, library-size closure, log offset, or batch correction (ComBat-seq / `B-03` / `B-04` remain disabled)
+- **Out of Scope (refused fail-closed):** FASTQ / raw reads, single-cell RNA-seq, miRNA/non-coding specialized assays, cross-species integration, clinical prediction, AI-generated scientific decisions, transcript/isoform-level integration, differential expression / enrichment analysis, and disabled batch-correction algorithms (`B-01`–`B-04` / ComBat-seq).
 
 ### Four Explicit Compatibility Outcomes (J-04)
 1. **`compatible`** — All required study, representation, namespace, annotation, J-02 methodological, and common-tissue checks pass (`passes_integration_gate = true`).
@@ -140,7 +141,7 @@ Pass `--no-open` to avoid opening a browser automatically, or `--workspace <dir>
 The local Web UI uses Python's `ThreadingHTTPServer` and invokes the real BioNexus backend directly:
 1. **Load Reproducible Synthetic Demo** or **Upload Files** (expression matrix, sample metadata, pinned gene annotation, approved metadata decisions JSON) with immutable per-upload storage and SHA-256 pinning. When uploading an annotation, Study ID / Representation / Namespace inputs are automatically disabled; for study matrices/metadata/decisions, a non-empty Study ID is required.
 2. **Run Intake (M1)** per study to inspect a per-check validation table (`Check ID`, `Rule`, `Outcome`, `Decision Basis`, `Limitations`).
-3. **Assess Compatibility (`assess`)** or **Run Permitted Integration (`integrate`)** in `SP-T` or `SP-P`, displaying KPIs, study admission/exclusion tables, color-coded pairwise compatibility states (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`) with expandable scientific findings, `V-01 PASS`/`FAIL` validation status, ranked unlock questions, and exclusions.
+3. **Assess Compatibility (`assess`)** or **Run Permitted Integration (`integrate`)** in `SP-T`, `SP-P`, or uncorrected `SP-C` raw integer counts, displaying KPIs, study admission/exclusion tables, color-coded pairwise compatibility states (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`) with expandable scientific findings, `V-01 PASS`/`FAIL` validation status, ranked unlock questions, and exclusions.
 4. **Verify Run**, open the standalone **HTML Report**, and **Export & Download Verified ZIP Bundle**.
 5. **Reopen & Verify Exported Bundle (.zip)** in Section 6 of the Web UI (or run `bionexus verify-bundle <bundle.zip>` from the CLI) to re-verify all member SHA-256 hashes against `bundle_manifest.json` and view the reopened run summary.
 
@@ -194,7 +195,7 @@ python scripts/coverage_report.py
 ```
 
 ### Known V1 Limitations
-- **`SP-C` (ComBat-seq batch-corrected integration space)** is intentionally not implemented in V1 and fails closed (`ProjectError`).
+- **Disabled batch correction (`B-03` / `B-04` / ComBat-seq):** While uncorrected `SP-C` raw `int64` count integration is supported, batch-correction execution (`B-01`–`B-04` / ComBat-seq) remains disabled in V1 until `E-BATCH` and Set B validation pass.
 - **Local CLI `data_class` trust boundary:** While the Web UI prevents caller-supplied `data_class="synthetic"` misclassification via server-side origin tracking, local CLI `project.json` files rely on the operator's local `data_class` declaration.
 - **Windows platform test skips (4 expected skips):** POSIX `chmod 000` permissions tests (2) and Windows symlink privilege `WinError 1314` tests (2) skip cleanly on unprivileged Windows hosts.
 - **Branch & Governance History:** Full V1 CLI wiring (`integrate`, `assess`, `verify-run`, `report-html`, `export`, `verify-bundle`, `ui`) and V1 release modules were completed on `implementation/m1-intake` (superseding the earlier Stage S2 `assess`/`verify-run`-only product CLI scope), while preserving `main`, protected T1.7 metadata/duplicate modules (`metadata.py`, `duplicates.py`, `test_metadata.py`, `test_duplicates.py`), and frozen `F01`–`F31` fixtures untouched.

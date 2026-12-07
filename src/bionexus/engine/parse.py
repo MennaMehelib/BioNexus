@@ -132,3 +132,155 @@ def write_matrix(frame: pd.DataFrame, path: Path) -> None:
     for label, row in zip(frame.index, arr):
         lines.append("\t".join([str(label), *[repr(float(v)) for v in row]]))
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+import csv as _csv
+import re as _re
+from dataclasses import dataclass as _dataclass
+
+INT64_MAX = (1 << 63) - 1
+_NONNEG_INT_TOKEN_RE = _re.compile(r"^[0-9]+$")
+
+
+@_dataclass(frozen=True)
+class ParsedIntegerMatrix:
+    frame: pd.DataFrame
+    sha256: str
+    delimiter: str
+    n_genes: int
+    n_samples: int
+    na_mask: np.ndarray | None = None
+
+
+def exact_int64_sum(values) -> int:
+    """Sum exact non-negative integers using Python int, failing on overflow above int64 max."""
+    total = 0
+    for raw in values:
+        if isinstance(raw, bool):
+            raise ParseError("Boolean values are not permitted in SP-C exact integer summation")
+        if isinstance(raw, np.integer):
+            val = int(raw)
+        elif isinstance(raw, int):
+            val = raw
+        else:
+            raise ParseError(
+                f"Non-integer value {raw!r} ({type(raw).__name__}) is not permitted in SP-C integer summation"
+            )
+        if val < 0 or val > INT64_MAX:
+            raise ParseError(f"Integer value {val} is out of valid int64 non-negative range [0, {INT64_MAX}]")
+        total += val
+        if total > INT64_MAX:
+            raise ParseError(f"Integer summation overflow: sum exceeds int64 max ({INT64_MAX})")
+    return total
+
+
+def _parse_exact_nonneg_int_token(raw_token: str, *, gene_id: str, sample_id: str) -> int:
+    tok = raw_token.strip()
+    if tok == "" or tok in NA_TOKENS:
+        raise ParseError(f"Missing or NA token {raw_token!r} at ({gene_id}, {sample_id}) in SP-C raw counts")
+    if tok.startswith("-"):
+        raise ParseError(f"Negative value {tok!r} at ({gene_id}, {sample_id}) is not permitted in SP-C raw counts")
+    if not _NONNEG_INT_TOKEN_RE.fullmatch(tok):
+        raise ParseError(
+            f"Malformed or non-integer token {tok!r} at ({gene_id}, {sample_id}) in SP-C raw counts; "
+            "expected non-negative exact integer token without decimal or exponent formatting"
+        )
+    val = int(tok)
+    if val < 0 or val > INT64_MAX:
+        raise ParseError(
+            f"Integer count {tok!r} at ({gene_id}, {sample_id}) exceeds int64 maximum ({INT64_MAX})"
+        )
+    return val
+
+
+def read_integer_matrix(path: Path, *, allow_na: bool = False) -> ParsedIntegerMatrix:
+    """Parse an SP-C matrix directly from text integer tokens to int64 without float64 coercion."""
+    import hashlib
+    p = Path(path)
+    raw_bytes = p.read_bytes()
+    sha = hashlib.sha256(raw_bytes).hexdigest()
+    text = _read_text(p)
+    sep = _delimiter(p)
+    nonempty_lines = [line for line in text.splitlines() if line.strip() != ""]
+    if not nonempty_lines:
+        raise ParseError(f"Matrix file is empty: {p}")
+    rows_raw = list(_csv.reader(nonempty_lines, delimiter=sep))
+    header = [h.strip() for h in rows_raw[0]]
+    if len(header) < 2:
+        raise ParseError(f"Matrix {p} must have a gene ID column and at least one sample column")
+    sample_ids = header[1:]
+    if any(s == "" for s in sample_ids):
+        raise ParseError(f"Empty sample column header in {p}")
+    if len(set(sample_ids)) != len(sample_ids):
+        seen: set[str] = set()
+        dups = [s for s in sample_ids if s in seen or seen.add(s)]
+        raise ParseError(f"Duplicate sample columns in {p}: {dups[:5]}")
+    gene_ids: list[str] = []
+    seen_genes: set[str] = set()
+    parsed_rows: list[list[int]] = []
+    na_rows_bool: list[list[bool]] = []
+    expected_cols = len(header)
+    for row_idx, cells in enumerate(rows_raw[1:], start=2):
+        if len(cells) != expected_cols:
+            raise ParseError(
+                f"Ragged row {row_idx} in {p}: expected {expected_cols} columns, got {len(cells)}"
+            )
+        gene_id = cells[0].strip()
+        if gene_id == "" or gene_id in NA_TOKENS:
+            raise ParseError(f"Empty or NA gene_id at row {row_idx} in {p}")
+        if gene_id in seen_genes:
+            raise ParseError(f"Duplicate gene_id {gene_id!r} at row {row_idx} in {p}")
+        seen_genes.add(gene_id)
+        gene_ids.append(gene_id)
+        row_vals: list[int] = []
+        row_na: list[bool] = []
+        for sample_id, raw_tok in zip(sample_ids, cells[1:]):
+            tok = raw_tok.strip()
+            if allow_na and tok != "" and tok in NA_TOKENS:
+                row_vals.append(0)
+                row_na.append(True)
+            else:
+                row_vals.append(_parse_exact_nonneg_int_token(raw_tok, gene_id=gene_id, sample_id=sample_id))
+                row_na.append(False)
+        parsed_rows.append(row_vals)
+        na_rows_bool.append(row_na)
+    if not gene_ids:
+        raise ParseError(f"Matrix {p} contains header only and zero gene rows")
+    arr = np.array(parsed_rows, dtype=np.int64)
+    na_mask = np.array(na_rows_bool, dtype=bool)
+    frame = pd.DataFrame(arr, index=gene_ids, columns=sample_ids, dtype=np.int64)
+    return ParsedIntegerMatrix(
+        frame=frame,
+        sha256=sha,
+        delimiter=sep,
+        n_genes=len(gene_ids),
+        n_samples=len(sample_ids),
+        na_mask=na_mask,
+    )
+
+
+def write_integer_matrix(frame: pd.DataFrame, path: Path) -> None:
+    """Validate exact int64 non-negative integers and serialize without float conversion."""
+    if not isinstance(frame, pd.DataFrame):
+        raise ParseError("write_integer_matrix requires a pandas DataFrame")
+    if frame.dtypes.apply(lambda dt: dt == np.bool_).any():
+        raise ParseError("Boolean columns are not permitted in write_integer_matrix")
+    lines = ["\t".join(["gene_id", *[str(c) for c in frame.columns]])]
+    for label, (_, row) in zip(frame.index, frame.iterrows()):
+        tokens: list[str] = [str(label)]
+        for col, raw in zip(frame.columns, row.tolist()):
+            if isinstance(raw, bool):
+                raise ParseError(f"Boolean value {raw!r} at ({label}, {col}) is not permitted in write_integer_matrix")
+            if not isinstance(raw, (int, np.integer)):
+                raise ParseError(
+                    f"Non-integer value {raw!r} ({type(raw).__name__}) at ({label}, {col}) "
+                    "is not permitted in write_integer_matrix"
+                )
+            val = int(raw)
+            if val < 0 or val > INT64_MAX:
+                raise ParseError(
+                    f"Integer value {val} at ({label}, {col}) out of valid int64 range [0, {INT64_MAX}]"
+                )
+            tokens.append(str(val))
+        lines.append("\t".join(tokens))
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
