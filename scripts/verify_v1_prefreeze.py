@@ -486,10 +486,20 @@ def check_governance_manifest(repo_root: Path = REPO_ROOT) -> dict:
                 }
 
     pending_external: list[str] = []
-    if str(decisions["OD-3"]["status"]).strip().lower().startswith("pending") or not _has_valid_approver(decisions["OD-3"]):
-        pending_external.append("od3_unseen_accession_resolution")
-    if str(decisions["OD-4"]["status"]).strip().lower().startswith("pending") or not _has_valid_approver(decisions["OD-4"]):
-        pending_external.append("od4_supervisor_review_and_j03_freeze")
+    superseded_legacy: list[str] = []
+    for key, gate_name in (
+        ("OD-3", "od3_unseen_accession_resolution"),
+        ("OD-4", "od4_supervisor_review_and_j03_freeze"),
+    ):
+        entry = decisions[key]
+        st_low = str(entry["status"]).strip().lower()
+        is_approved = (st_low == "approved" or st_low.startswith("approved_")) and _has_valid_approver(entry)
+        if is_approved:
+            continue
+        if entry.get("superseded_for_v1_delivery") is True or st_low.startswith(("retired_", "deferred_post_v1")):
+            superseded_legacy.append(gate_name)
+        elif st_low.startswith("pending") or not _has_valid_approver(entry):
+            pending_external.append(gate_name)
 
     return {
         "status": "PASS",
@@ -499,6 +509,7 @@ def check_governance_manifest(repo_root: Path = REPO_ROOT) -> dict:
         "recorded_decision_ids": sorted(decisions.keys()),
         "v1_conservative_statuses": {k: str(decisions[k]["status"]) for k in required_ids},
         "external_pending_approvals": pending_external,
+        "superseded_legacy_gates": superseded_legacy,
     }
 
 
@@ -562,9 +573,13 @@ def _check_governance_baselines(
     gov_m = gov_manifest if gov_manifest is not None else check_governance_manifest(repo_root)
     set_b_res = set_b if set_b is not None else check_set_b_preregistration(repo_root)
     pending_ext = set(gov_m.get("external_pending_approvals", []))
+    superseded = set(gov_m.get("superseded_legacy_gates", []))
 
     gov_status = gov_m.get("status")
-    if "od3_unseen_accession_resolution" in pending_ext:
+    if "od3_unseen_accession_resolution" in superseded:
+        od3_status = "SUPERSEDED_BY_OWNER"
+        od3_reason = "external Owner closure deferred post-V1 by OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08 (Set U stays conservatively excluded; approved_by remains null)"
+    elif "od3_unseen_accession_resolution" in pending_ext:
         od3_status = "PENDING_EXTERNAL"
         od3_reason = "external Owner resolution pending (conflicting accession conservatively kept in locked U)"
     elif gov_status == "PASS":
@@ -574,7 +589,10 @@ def _check_governance_baselines(
         od3_status = gov_status
         od3_reason = gov_m.get("reason", "governance manifest missing or invalid")
 
-    if "od4_supervisor_review_and_j03_freeze" in pending_ext:
+    if "od4_supervisor_review_and_j03_freeze" in superseded:
+        od4_status = "SUPERSEDED_BY_OWNER"
+        od4_reason = "legacy OD-4 V1 blocker retired by OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08 (external Supervisor approval never obtained/fabricated; J-03 operates under owner_approved_v1_active while B-01..B-04 stay disabled)"
+    elif "od4_supervisor_review_and_j03_freeze" in pending_ext:
         od4_status = "PENDING_EXTERNAL"
         od4_reason = "external Supervisor review pending; J-03 retains pending_od4_supervisor_review tag"
     elif gov_status == "PASS":

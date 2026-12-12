@@ -138,6 +138,14 @@ def prepare_spc_study(upload: StudyUpload, annotation: PinnedAnnotation) -> Stud
         )
     )
 
+    if rep == "unknown":
+        return _exclude_study(
+            run,
+            "T-07",
+            Outcome.NOT_ASSESSABLE,
+            "declared representation 'unknown' is unverified/unavailable: not admissible to SP-C",
+            "verify uncorrected raw integer counts (R1) for SP-C; unverified unknown matrices enter exploratory SP-T",
+        )
     if rep in SPT_REPRESENTATIONS:
         return _exclude_study(
             run,

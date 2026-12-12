@@ -220,9 +220,10 @@ def test_j03_all_six_categories_determinism_cross_format_and_bundle_verify(tmp_p
     report_md = (run_a / "report.md").read_text(encoding="utf-8")
     report_html = render_html(run_a)
 
-    # All 6 J-03 categories L1..L6 present and tagged pending OD-4
+    # All 6 J-03 categories L1..L6 present under Owner-approved V1 active catalogue
     g1_j03 = manifest["j03_limitations"]
-    assert g1_j03["catalogue_validation_status"] == "pending_od4_supervisor_review"
+    assert g1_j03["catalogue_validation_status"] == "owner_approved_v1_active"
+    assert g1_j03["legacy_od4_status"] == "retired_as_v1_blocker_by_owner"
     assert g1_j03["categories_defined"] == sorted(J03_CATALOGUE)
     present_codes = {it["code"] for it in g1_j03["items"]}
     assert present_codes == {"L1", "L2", "L3", "L4", "L5", "L6"}
@@ -237,8 +238,8 @@ def test_j03_all_six_categories_determinism_cross_format_and_bundle_verify(tmp_p
     expected_j01_str = f"T={gj['T']}, Q={gj['Q']}, J={gj['J']}"
     assert expected_j01_str in report_md
     assert expected_j01_str in report_html
-    assert "pending_od4_supervisor_review" in report_md
-    assert "pending_od4_supervisor_review" in report_html
+    assert "owner_approved_v1_active" in report_md
+    assert "owner_approved_v1_active" in report_html
     for code in ("L1", "L2", "L3", "L4", "L5", "L6"):
         assert f"[{code}]" in report_md
         assert f"<code>{code}</code>" in report_html

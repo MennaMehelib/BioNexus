@@ -828,7 +828,7 @@ def test_J_03_P_structured_l1_to_l6_emitted_with_pending_od4(tmp_path):
     u2 = _make_spc_upload(tmp_path, "SC2", ["s3", "s4"], [[gene_id(1), "30", "40"]], ann_path, donors=["D_X", "D4"])
     pa = assess_pair(prepare_spc_study(u1, ann), prepare_spc_study(u2, ann))
     j03 = pa.j03_limitations
-    assert j03["catalogue_validation_status"] == "pending_od4_supervisor_review"
+    assert j03["catalogue_validation_status"] == "owner_approved_v1_active"
     assert set(J03_CATALOGUE) == {"L1", "L2", "L3", "L4", "L5", "L6"}
     assert any(it["code"] == "L3" and it["status"] == "detected_overlap" for it in j03["items"])
 
@@ -853,7 +853,7 @@ def test_J_03_E_minimal_clean_pair_still_records_l6_gate():
         donor_overlap={"status": "not_assessed", "shared_donors": {}},
         space="SP-C",
     )
-    assert res["catalogue_validation_status"] == "pending_od4_supervisor_review"
+    assert res["catalogue_validation_status"] == "owner_approved_v1_active"
     assert any(it["code"] == "L6" for it in res["items"])
 
 

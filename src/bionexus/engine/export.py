@@ -16,6 +16,8 @@ from typing import Any
 
 from ..provenance import sha256_file
 from .project import verify_run
+from ..web_brand import FAVICON, WORDMARK
+from .run_presentation import describe_run, outcome_heading
 
 BUNDLE_SCHEMA = "bionexus.export_bundle.v1"
 FIXED_ZIP_TIME = (2020, 1, 1, 0, 0, 0)
@@ -103,6 +105,21 @@ def render_html(run_dir: Path) -> str:
     project_meta = manifest.get("project") or {}
     annotation = manifest.get("annotation") or {}
     inputs = manifest.get("inputs") or []
+
+    outcome = describe_run(run_dir, summary, verification)
+    counts = outcome.get("actual") or outcome.get("planned")
+    count_text = (
+        ("Planned: " if "planned" in outcome else "")
+        + f"{counts['studies']} studies · {counts['samples']} samples · {counts['genes']} shared genes"
+        if counts else ""
+    )
+    recovery = ""
+    compatibility_outcome = "Eligible group found" if summary.get("planned_groups") else "No eligible group"
+    if outcome["matrix"] == "Matrix blocked":
+        question = next((q.get("question") for q in questions if q.get("question")), None)
+        failed = groups_doc.get("failed") or []
+        reason = failed[0].get("reason") if failed else None
+        recovery = "No eligible multi-study group. " + (reason or question or "Review compatibility findings.")
 
     # Studies table
     study_rows: list[list[str]] = []
@@ -204,7 +221,7 @@ def render_html(run_dir: Path) -> str:
                 limitations.append(lim)
 
     j03_dedup: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    j03_cat_status = "pending_od4_supervisor_review"
+    j03_cat_status = "owner_approved_v1_active"
     for g in (groups_doc.get("integrated") or planned_groups):
         j03 = g.get("j03_limitations") or {}
         if j03.get("catalogue_validation_status"):
@@ -259,58 +276,88 @@ def render_html(run_dir: Path) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BioNexus V1 Verification &amp; Compatibility Report</title>
+<title>BioNexus Verification &amp; Compatibility Report</title>
+{FAVICON}
 <style>
   :root {{
-    --bg: #f6f8fb; --card: #ffffff; --text: #162032; --muted: #5b677d;
-    --border: #d9e1ec; --accent: #135d66; --ok-bg: #dcfce7; --ok-fg: #166534;
-    --warn-bg: #fef3c7; --warn-fg: #92400e; --rev-bg: #e0f2fe; --rev-fg: #075985;
-    --bad-bg: #fee2e2; --bad-fg: #991b1b;
+    --bg: #f6f9fb; --card: #ffffff; --text: #162333; --muted: #5a6c80;
+    --border: #dce6ee; --accent: #0f766e; --blue: #0284c7; --ok-bg: #e7f6ee; --ok-fg: #146c43;
+    --warn-bg: #fef5e2; --warn-fg: #92560a; --rev-bg: #e8f4fc; --rev-fg: #0c5d88;
+    --bad-bg: #fdeaea; --bad-fg: #9f2626;
   }}
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-         background: var(--bg); color: var(--text); line-height: 1.5; }}
-  .wrap {{ max-width: 1180px; margin: 0 auto; padding: 24px; }}
-  header {{ background: linear-gradient(135deg, #0f2942, #135d66); color: #fff;
-            padding: 24px 28px; border-radius: 12px; margin-bottom: 20px; }}
-  header h1 {{ margin: 0 0 6px 0; font-size: 1.55rem; }}
-  header p {{ margin: 0; opacity: 0.9; font-size: 0.95rem; }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-           gap: 12px; margin-bottom: 20px; }}
-  .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-          padding: 14px 16px; }}
-  .kpi .label {{ font-size: 0.78rem; text-transform: uppercase; color: var(--muted);
-                 letter-spacing: 0.04em; }}
-  .kpi .val {{ font-size: 1.35rem; font-weight: 700; margin-top: 4px; }}
-  section {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px;
-             padding: 18px 20px; margin-bottom: 18px; overflow-x: auto; }}
-  h2 {{ margin: 0 0 12px 0; font-size: 1.12rem; color: #0f2942; border-bottom: 1px solid var(--border);
+  body {{ margin: 0; font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+         background: var(--bg); color: var(--text); line-height: 1.55; }}
+  .wrap {{ max-width: 1160px; margin: 0 auto; padding: 26px 24px 40px; }}
+  header {{ background: var(--card); border: 1px solid var(--border); border-top: 4px solid var(--accent);
+            padding: 22px 26px; border-radius: 14px; margin-bottom: 18px; }}
+  .report-brand {{ display:flex; align-items:center; gap:10px; margin-bottom:16px; }}
+  .brand-symbol {{ display:inline-flex; width:36px; height:36px; }}
+  .brand-symbol svg {{ width:100%; height:100%; }}
+  .brand-title {{ font-size:1.15rem; letter-spacing:-.03em; }}
+  header h1 {{ margin: 0 0 6px 0; font-size: 1.48rem; color: #0f2942; }}
+  header p {{ margin: 0; color: var(--muted); font-size: 0.92rem; }}
+  .hero-outcome {{ background: var(--card); border: 1px solid var(--border); border-left: 5px solid var(--accent);
+                   border-radius: 14px; padding: 20px 24px; margin-bottom: 18px; }}
+  .hero-outcome h2 {{ margin: 0 0 6px 0; font-size: 1.35rem; color: #0f2942; border: 0; padding: 0; }}
+  .status-strip {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+                   gap: 10px; margin-top: 14px; }}
+  .status-cell {{ background: #f8fbfd; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }}
+  .status-cell .lbl {{ font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }}
+  .status-cell .val {{ font-size: 1.02rem; font-weight: 700; color: #0f2942; margin-top: 2px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+           gap: 12px; margin-bottom: 18px; }}
+  .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+          padding: 13px 15px; }}
+  .kpi .label {{ font-size: 0.75rem; text-transform: uppercase; color: var(--muted);
+                 letter-spacing: 0.04em; font-weight: 600; }}
+  .kpi .val {{ font-size: 1.32rem; font-weight: 700; margin-top: 3px; color: #0f2942; }}
+  section, details.card {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+              padding: 18px 20px; margin-bottom: 16px; overflow-x: auto; }}
+  details.card summary {{ cursor: pointer; font-weight: 700; font-size: 1.02rem; color: #0f2942; }}
+  h2 {{ margin: 0 0 12px 0; font-size: 1.08rem; color: #0f2942; border-bottom: 1px solid var(--border);
         padding-bottom: 6px; }}
-  table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
-  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #edf1f7; vertical-align: top; }}
-  th {{ font-weight: 600; color: var(--muted); font-size: 0.82rem; text-transform: uppercase; }}
-  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85em; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.89rem; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #edf2f7; vertical-align: top; }}
+  th {{ font-weight: 600; color: var(--muted); font-size: 0.78rem; text-transform: uppercase; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84em; background: #f2f6fa; padding: 1px 4px; border-radius: 4px; }}
   .hash {{ word-break: break-all; }}
-  .badge {{ display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.8rem;
+  .badge {{ display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.78rem;
             font-weight: 600; white-space: nowrap; }}
   .badge-ok {{ background: var(--ok-bg); color: var(--ok-fg); }}
   .badge-warn {{ background: var(--warn-bg); color: var(--warn-fg); }}
   .badge-review {{ background: var(--rev-bg); color: var(--rev-fg); }}
   .badge-bad {{ background: var(--bad-bg); color: var(--bad-fg); }}
   .badge-neutral {{ background: #e5e7eb; color: #374151; }}
-  .muted {{ color: var(--muted); font-size: 0.92rem; }}
-  pre {{ background: #f1f5f9; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 0.84rem; }}
+  .muted {{ color: var(--muted); font-size: 0.91rem; }}
+  pre {{ background: #f4f7fa; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 0.83rem; border: 1px solid var(--border); }}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>BioNexus V1 Compatibility &amp; Integration Report</h1>
+    <div class="report-brand">{WORDMARK}</div>
+    <h1>BioNexus Compatibility &amp; Integration Report</h1>
     <p>Verified read-only scientific summary &middot; Mode: <strong>{_esc(mode)}</strong>
-       &middot; Space: <strong>{_esc(space)}</strong>
+       &middot; Target Space: <strong>{_esc(space)}</strong>
        &middot; Data class: <strong>{_esc(project_meta.get('data_class', 'unspecified'))}</strong>
-       &middot; Verification: <strong>PASS</strong> ({_esc(verification.get('outputs_checked', 0))} outputs checked)</p>
+       &middot; Intended-Use Scope: <strong>Exploratory Analysis &amp; Pattern Discovery</strong></p>
   </header>
+
+  <div class="hero-outcome" style="border-left-color:{'#0f766e' if outcome['validation'] == 'PASS' else '#A96B18'}">
+    <h2>{_esc(outcome_heading(outcome))}{f' &middot; {_esc(count_text)}' if outcome.get("actual") and count_text else ''}</h2>
+    {f'<p><strong>Planned:</strong> {_esc(count_text.replace("Planned: ", ""))}</p>' if "planned" in outcome and count_text else ''}
+    {f'<p>{_esc(recovery)}</p>' if recovery else ''}
+    <div class="status-strip">
+      <div class="status-cell"><div class="lbl">Compatibility outcome</div><div class="val">{_esc(compatibility_outcome)}</div></div>
+      <div class="status-cell"><div class="lbl">Integration execution</div><div class="val">{_esc(outcome["execution"])}</div></div>
+      <div class="status-cell"><div class="lbl">Matrix outcome</div><div class="val">{_esc(outcome["matrix"])}</div></div>
+      <div class="status-cell"><div class="lbl">Matrix validation</div><div class="val">{_esc(outcome["validation"])}</div></div>
+      <div class="status-cell"><div class="lbl">Export availability</div><div class="val">{_esc("Unavailable" if outcome["validation"] == "FAIL" or (outcome["matrix"] == "Matrix built" and outcome["validation"] != "PASS") else "Run outputs available")}</div></div>
+      <div class="status-cell"><div class="lbl">Run-file verification</div><div class="val">{_esc(outcome["verification"])} ({_esc(verification.get('outputs_checked', 0))} files)</div></div>
+    </div>
+    <p class="muted" style="margin:12px 0 0;">Exploratory Analysis &amp; Pattern Discovery only; technical compatibility and matrix creation do not imply pooled differential expression, clinical prediction, or meta-analysis validity. <a href="#limitations">Review warnings &amp; limitations</a></p>
+  </div>
 
   <div class="grid">
     <div class="kpi"><div class="label">Studies Uploaded</div><div class="val">{_esc(summary.get('studies_uploaded', 0))}</div></div>
@@ -320,6 +367,11 @@ def render_html(run_dir: Path) -> str:
     <div class="kpi"><div class="label">Integrated Groups</div><div class="val">{_esc(len(summary.get('groups') or []))}</div></div>
     <div class="kpi"><div class="label">Unlock Questions</div><div class="val">{_esc(summary.get('questions', len(questions)))}</div></div>
   </div>
+
+  <section id="limitations">
+    <h2>Warnings &amp; Scientific Limitations</h2>
+    {lim_html}
+  </section>
 
   <section>
     <h2>1. Studies</h2>
@@ -341,28 +393,23 @@ def render_html(run_dir: Path) -> str:
     {_render_table(['Rank', 'Study / Pair', 'Rule', 'Question', 'Samples Unlocked'], q_rows, 'No open unlock questions.')}
   </section>
 
-  <section>
-    <h2>5. Exclusions ({_esc(len(excl_rows))} total)</h2>
-    {_render_table(excl_headers, excl_table_rows, 'No exclusions recorded.')}
-  </section>
+  <details class="card">
+    <summary>Technical Details &middot; Exclusions ({_esc(len(excl_rows))} total)</summary>
+    <div style="margin-top:12px;">{_render_table(excl_headers, excl_table_rows, 'No exclusions recorded.')}</div>
+  </details>
 
-  <section>
-    <h2>6. Limitations</h2>
-    {lim_html}
-  </section>
-
-  <section>
-    <h2>7. Input Pins &amp; Provenance</h2>
-    <p class="muted">Annotation release: <code>{_esc(annotation.get('release'))}</code> &middot;
+  <details class="card">
+    <summary>Technical Details &middot; Input Pins &amp; SHA-256 Provenance</summary>
+    <p class="muted" style="margin-top:10px;">Annotation release: <code>{_esc(annotation.get('release'))}</code> &middot;
        Annotation SHA-256: <code class="hash">{_esc(annotation.get('sha256'))}</code><br>
        Run Manifest SHA-256: <code class="hash">{_esc(manifest_sha)}</code></p>
     {_render_table(['Study', 'Matrix File', 'Matrix SHA-256', 'Metadata File', 'Metadata SHA-256'], input_rows, 'No pinned inputs listed.')}
-  </section>
+  </details>
 
-  <section>
-    <h2>8. Text Report (report.md)</h2>
-    <pre>{_esc(report_md)}</pre>
-  </section>
+  <details class="card">
+    <summary>Technical Details &middot; Markdown Report (report.md)</summary>
+    <pre style="margin-top:12px;">{_esc(report_md)}</pre>
+  </details>
 </div>
 </body>
 </html>

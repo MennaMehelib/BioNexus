@@ -1150,3 +1150,344 @@ def assess_j02_missing_g1_evidence(
                 limitations=limitations, decision_basis=basis,
             ))
     return tuple(records)
+
+
+# ---------- J-02 v0.3 tiered missing-evidence and scenario-trigger evaluator (AMEND-V1-J02-0.3) ----------
+
+J02_V03_TIERS: dict[str, str] = {
+    "gene_level_value_calculation_normalization": "ESSENTIAL_SCALE",
+    "quantification_approach": "SUPPORTING_CONDITIONAL",
+    "source_annotation": "SUPPORTING_CONDITIONAL",
+    "library_preparation": "SUPPORTING_CONDITIONAL",
+    "library_layout": "SUPPORTING_CONDITIONAL",
+    "read_length": "SUPPORTING_CONDITIONAL",
+    "quantifier_software_identity_version": "SUPPORTING",
+    "read_fragment_assignment_method": "SCENARIO_DEPENDENT",
+    "ambiguous_multimapping_handling": "SCENARIO_DEPENDENT",
+    "strandedness": "SCENARIO_DEPENDENT",
+    "relevant_software_settings": "SUPPORTING_CONDITIONAL",
+    "mapping_reference_feature_mapping_evidence": "ESSENTIAL",
+}
+
+
+def _claim_is_missing_or_incomplete(
+    claim: ComponentClaim | None,
+    criticality: str,
+    e1: bool,
+) -> bool:
+    if claim is None:
+        return True
+    if not isinstance(claim.complete, bool) or not claim.complete:
+        return True
+    if (
+        claim.value is None
+        or (isinstance(claim.value, str) and not claim.value.strip())
+        or not _has_text(claim.citation)
+        or not _has_text(claim.source_scope)
+        or not _has_text(claim.source_level)
+    ):
+        return True
+    if criticality == "CONDITIONAL" and not (e1 and claim.applicability in (None, "UNRESOLVED")):
+        if claim.applicability not in APPLICABILITY or claim.applicability == "UNRESOLVED":
+            return True
+        if not claim.applicability_evidence or not _has_text(claim.applicability_basis):
+            return True
+    return False
+
+
+def _route_to_outcome(route: str | None) -> Outcome:
+    if route == "blocked":
+        return Outcome.BLOCKED
+    if route == "need_decision":
+        return Outcome.NEED_DECISION
+    if route == "not_assessable":
+        return Outcome.NOT_ASSESSABLE
+    return Outcome.NEED_FACT
+
+
+def evaluate_j02_v03_component(
+    component: str,
+    purpose: str,
+    left: ComponentClaim | None,
+    right: ComponentClaim | None,
+    *,
+    study_labels: tuple[str, str] = ("left", "right"),
+    policy_context: Mapping[str, Any] | None = None,
+) -> tuple[Outcome, str, dict, tuple[str, ...]]:
+    """J-02 v0.3 tiered component evaluation (AMEND-V1-J02-0.3).
+
+    Missing evidence never emits PASS: non-triggered Supporting / Scenario-Dependent gaps
+    emit LIMITATION (with limitation_kind='documentation_gap' and
+    plausible_quantitative_impact=False); essential gaps or triggered scenarios escalate
+    to NEED_FACT, NEED_DECISION, or BLOCKED.
+    """
+    criticality = CRITICALITY[component][0 if purpose == "J02-P1" else 1]
+    if criticality == "NOT_REQUIRED":
+        return _component_outcome(component, purpose, left, right, study_labels=study_labels)
+
+    ctx = policy_context or {}
+    claims = {study_labels[0]: left, study_labels[1]: right}
+    e1 = _e1_eligible(component, purpose, criticality, left, right)
+
+    # Hard validation / conflicting evidence always delegates cleanly to fail closed.
+    for claim in (left, right):
+        if claim is not None and (
+            not isinstance(claim.complete, bool)
+            or bool(claim.conflicting_evidence)
+            or (claim.applicability is not None and claim.applicability not in APPLICABILITY)
+            or (claim.impact is not None and claim.impact not in IMPACTS)
+        ):
+            return _component_outcome(component, purpose, left, right, study_labels=study_labels)
+
+    left_missing = _claim_is_missing_or_incomplete(left, criticality, e1)
+    right_missing = _claim_is_missing_or_incomplete(right, criticality, e1)
+
+    if not left_missing and not right_missing:
+        # Space-specific / observable scenario triggers apply even when claim containers are complete
+        # (e.g., SP-C counting_semantics conflict, SP-C E1+E2, SP-T effective_length_class mismatch).
+        space_trig_route: str | None = None
+        space_trig_reason = ""
+        if component == "gene_level_value_calculation_normalization" and ctx.get("scale_contradicted"):
+            space_trig_route = "blocked"
+            space_trig_reason = "declared expression scale contradicts observed matrix numeric properties or verified source evidence"
+        elif component == "quantification_approach" and ctx.get("quantification_trigger") in {"need_fact", "need_decision", "blocked"}:
+            space_trig_route = str(ctx["quantification_trigger"])
+            space_trig_reason = str(ctx.get("quantification_reason") or "quantification estimand requires verification or decision")
+        elif component in {"read_fragment_assignment_method", "ambiguous_multimapping_handling"} and ctx.get("counting_trigger") in {"need_fact", "need_decision"}:
+            space_trig_route = str(ctx["counting_trigger"])
+            space_trig_reason = str(ctx.get("counting_reason") or f"{component}: counting semantics conflict requires resolution")
+        elif component == "strandedness" and ctx.get("strandedness_trigger") in {"need_fact", "need_decision"}:
+            space_trig_route = str(ctx["strandedness_trigger"])
+            space_trig_reason = str(ctx.get("strandedness_reason") or "strandedness conflict requires resolution")
+        elif component == "relevant_software_settings" and ctx.get("conflicting_software_settings"):
+            space_trig_route = "need_decision"
+            space_trig_reason = "conflicting non-standard software settings require adjudication"
+        if space_trig_route is not None:
+            ev = {
+                "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                "left_value": left.value if left else None, "right_value": right.value if right else None,
+                "plausible_quantitative_impact": True, "trigger": space_trig_route,
+            }
+            return _route_to_outcome(space_trig_route), space_trig_reason, ev, ()
+
+        # Both claims complete; check v0.3 purpose/scenario overrides when values differ and impact is unresolved.
+        if left is not None and right is not None and left.value != right.value:
+            unresolved_impact = left.impact in (None, "UNRESOLVED") or right.impact in (None, "UNRESOLVED")
+            if component == "gene_level_value_calculation_normalization" and unresolved_impact and ctx.get("spp_harmonized_mixed_scales"):
+                ev = {
+                    "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                    "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                    "limitation_kind": "spp_t01_harmonized_mixed_scales",
+                    "plausible_quantitative_impact": True,
+                }
+                msg = (
+                    f"Mixed SP-P source representations ({left.value} vs {right.value}) are harmonized "
+                    "to log2(CPM + c_P) via T-01; does not imply SP-C equivalence or preserve composition factors."
+                )
+                return Outcome.LIMITATION, msg, ev, (msg,)
+            if (
+                component == "gene_level_value_calculation_normalization"
+                and unresolved_impact
+                and ctx.get("spt_t02_harmonized_mixed_scales")
+                and not ctx.get("scale_contradicted")
+            ):
+                ev = {
+                    "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                    "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                    "limitation_kind": "spt_t02_harmonized_mixed_scales",
+                    "plausible_quantitative_impact": True,
+                }
+                msg = (
+                    f"Mixed SP-T source representations ({left.value} vs {right.value}) were harmonized by T-02 "
+                    "converting FPKM/RPKM to TPM over the study's uploaded gene universe; this does not prove "
+                    "effective-length equivalence or full quantitative equivalence."
+                )
+                return Outcome.LIMITATION, msg, ev, (msg,)
+            if component == "quantification_approach" and unresolved_impact and ctx.get("spp_harmonized_mixed_scales"):
+                ev = {
+                    "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                    "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                    "limitation_kind": "spp_mixed_quantification_approach",
+                    "plausible_quantitative_impact": True,
+                }
+                msg = (
+                    f"Differing quantification approaches ({left.value} vs {right.value}) across SP-P "
+                    "harmonized representations are disclosed as a quantitative limitation (does not imply SP-C equivalence)."
+                )
+                return Outcome.LIMITATION, msg, ev, (msg,)
+            if component == "library_preparation" and unresolved_impact:
+                trig = ctx.get("library_prep_trigger")
+                if trig in {"need_fact", "need_decision", "blocked"}:
+                    ev = {
+                        "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                        "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                        "plausible_quantitative_impact": True, "trigger": trig,
+                    }
+                    return _route_to_outcome(trig), "library preparation mismatch requires review under stated purpose", ev, ()
+                if ctx.get("same_selection_class_diff_kit"):
+                    ev = {
+                        "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                        "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                        "limitation_kind": "same_selection_class_kit_platform_difference",
+                        "plausible_quantitative_impact": False,
+                    }
+                    return (
+                        Outcome.LIMITATION,
+                        "same RNA-selection class across different kits/platforms (matching selection class does not prove equivalence; platform difference alone without chemistry/protocol conflict does not establish quantitative impact)",
+                        ev,
+                        ("Library preparation kit/platform differs within same RNA-selection class (non-blocking limitation; no demonstrated protocol conflict).",),
+                    )
+            if component in {"library_layout", "read_length"} and unresolved_impact:
+                trig = ctx.get("layout_length_trigger")
+                if trig in {"need_fact", "need_decision"}:
+                    ev = {
+                        "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                        "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                        "plausible_quantitative_impact": True,
+                        "read_spec_attempted": bool(ctx.get("read_spec_attempted", False)),
+                    }
+                    return _route_to_outcome(trig), f"{component} disparity may materially affect integration purpose", ev, ()
+                if trig == "exploratory_limitation":
+                    ev = {
+                        "purpose": purpose, "component": component, "tier": J02_V03_TIERS[component],
+                        "left_value": left.value, "right_value": right.value, "difference_observed": True,
+                        "limitation_kind": "exploratory_layout_read_length_disparity",
+                        "plausible_quantitative_impact": True,
+                        "assessed_purpose": "exploratory_analysis_and_pattern_discovery",
+                        "read_spec_attempted": bool(ctx.get("read_spec_attempted", False)),
+                    }
+                    msg = (
+                        f"{component} disparity ({left.value} vs {right.value}) evaluated under default "
+                        "Exploratory Analysis & Pattern Discovery purpose (non-blocking limitation; does not prove incompatibility)"
+                    )
+                    return Outcome.LIMITATION, msg, ev, (msg,)
+        out, basis, ev, lims = _component_outcome(component, purpose, left, right, study_labels=study_labels)
+        ev["tier"] = J02_V03_TIERS[component]
+        has_hash = all(c is not None and bool(c.evidence_sha256) for c in (left, right))
+        ev["evidence_status"] = "source_verified" if has_hash else "complete"
+        if out is Outcome.LIMITATION and "plausible_quantitative_impact" not in ev:
+            ev["plausible_quantitative_impact"] = True
+        return out, basis, ev, lims
+
+    # At least one side has missing or incomplete evidence -> NEVER PASS.
+    any_present = (left is not None) or (right is not None)
+    ev_status = "partially_supported" if any_present else "unavailable"
+    missing_sides = [s for s, c in claims.items() if _claim_is_missing_or_incomplete(c, criticality, e1)]
+    base_ev: dict[str, Any] = {
+        "purpose": purpose,
+        "component": component,
+        "criticality": criticality,
+        "tier": J02_V03_TIERS[component],
+        "evidence_status": ev_status,
+        "missing_claims": missing_sides,
+        "claims": {
+            s: (
+                None if c is None else {
+                    "value": c.value, "citation": c.citation, "complete": c.complete,
+                    "evidence_sha256": list(c.evidence_sha256), "evidence_quality": c.evidence_quality,
+                    "known_uncertainty": list(c.known_uncertainty),
+                }
+            )
+            for s, c in claims.items()
+        },
+    }
+
+    # Check scenario triggers & essential components
+    trigger_route: str | None = None
+    trigger_reason = ""
+    if component == "gene_level_value_calculation_normalization":
+        if ctx.get("scale_contradicted"):
+            trigger_route, trigger_reason = "blocked", "declared expression scale contradicts observed matrix numeric properties or verified source evidence"
+        elif ctx.get("scale_unavailable_exploratory"):
+            base_ev["limitation_kind"] = "unavailable_scale_exploratory_only"
+            base_ev["plausible_quantitative_impact"] = True
+            base_ev["assessed_purpose"] = "exploratory_analysis_and_pattern_discovery"
+            exp_msg = (
+                "expression scale is unknown/unavailable after authoritative source search; preserved verbatim "
+                "without scale assumption under default Exploratory Analysis & Pattern Discovery purpose"
+            )
+            return Outcome.LIMITATION, exp_msg, base_ev, (exp_msg,)
+        elif not ctx.get("scale_verified_or_confirmed", False):
+            trigger_route, trigger_reason = "need_fact", "expression representation scale is not source-verified or user-confirmed"
+        elif ctx.get("cross_scale_unverified_norm"):
+            trigger_route, trigger_reason = "need_fact", "cross-scale FPKM vs RPKM pairing requires verified normalization calculation claims"
+    elif component == "quantification_approach":
+        if ctx.get("quantification_trigger") in {"need_fact", "need_decision", "blocked"}:
+            trigger_route = str(ctx["quantification_trigger"])
+            trigger_reason = str(ctx.get("quantification_reason") or "quantification estimand requires verification or decision")
+        elif ctx.get("mixed_scales_unknown_quantifier"):
+            trigger_route = "need_fact"
+            trigger_reason = "mixed expression representations without documented quantification approach require fact verification"
+        elif ctx.get("n03_step3"):
+            trigger_route = "need_fact"
+            trigger_reason = "N-03 Step 3 many-to-one aggregation requires quantification/assignment verification"
+    elif component == "source_annotation":
+        if ctx.get("annotation_trigger") in {"need_fact", "need_decision", "blocked"}:
+            trigger_route = str(ctx["annotation_trigger"])
+            trigger_reason = str(ctx.get("annotation_reason") or "source annotation/universe check requires resolution")
+    elif component in {"read_fragment_assignment_method", "ambiguous_multimapping_handling"}:
+        if ctx.get("counting_trigger") in {"need_fact", "need_decision"}:
+            trigger_route = str(ctx["counting_trigger"])
+            trigger_reason = str(ctx.get("counting_reason") or f"{component}: plausible material counting difference requires resolution")
+        elif ctx.get("n03_step3") or (component == "ambiguous_multimapping_handling" and ctx.get("paralog_scope")):
+            trigger_route = "need_fact"
+            trigger_reason = f"{component} triggered by N-03 Step 3 or paralog-sensitive scope"
+    elif component == "strandedness":
+        if ctx.get("strandedness_trigger") in {"need_fact", "need_decision"}:
+            trigger_route = str(ctx["strandedness_trigger"])
+            trigger_reason = str(ctx.get("strandedness_reason") or "strandedness conflict or strand-sensitive scope requires resolution")
+    elif component == "library_preparation":
+        if ctx.get("library_prep_trigger") in {"need_fact", "need_decision", "blocked"}:
+            trigger_route = str(ctx["library_prep_trigger"])
+            trigger_reason = str(ctx.get("library_prep_reason") or "library preparation heterogeneity requires purpose adjudication")
+    elif component in {"library_layout", "read_length"}:
+        trig = ctx.get("layout_length_trigger")
+        if trig in {"need_fact", "need_decision"}:
+            trigger_route = str(trig)
+            trigger_reason = str(ctx.get("layout_length_reason") or f"{component} disparity may materially affect stated integration purpose")
+        elif trig == "exploratory_limitation":
+            base_ev["limitation_kind"] = "exploratory_layout_read_length_disparity"
+            base_ev["plausible_quantitative_impact"] = True
+            base_ev["assessed_purpose"] = "exploratory_analysis_and_pattern_discovery"
+            msg = str(
+                ctx.get("layout_length_reason")
+                or f"{component} disparity evaluated under default Exploratory Analysis & Pattern Discovery purpose (non-blocking limitation)"
+            )
+            return Outcome.LIMITATION, msg, base_ev, (msg,)
+    elif component == "quantifier_software_identity_version" and ctx.get("strict_repro_audit"):
+        trigger_route, trigger_reason = "need_fact", "strict pipeline reproduction audit requires exact software version"
+    elif component == "relevant_software_settings" and ctx.get("conflicting_software_settings"):
+        trigger_route, trigger_reason = "need_decision", "conflicting non-standard software settings require adjudication"
+
+    if trigger_route is not None:
+        out = _route_to_outcome(trigger_route)
+        if out is Outcome.NEED_FACT:
+            base_ev["missing_fact_keys"] = [
+                f"{purpose}:{s}:{component}:source_value_or_evidence" for s in missing_sides
+            ]
+        return out, trigger_reason, base_ev, ()
+
+    if (
+        component == "quantification_approach"
+        and ctx.get("spt_t02_harmonized_mixed_scales")
+        and not ctx.get("scale_contradicted")
+    ):
+        base_ev["limitation_kind"] = "spt_t02_unknown_quantification_approach"
+        base_ev["plausible_quantitative_impact"] = True
+        base_ev["assessed_purpose"] = "exploratory_analysis_and_pattern_discovery"
+        qa_msg = (
+            f"quantification_approach evidence {ev_status}; T-02 harmonized FPKM/RPKM to TPM over each "
+            "study's uploaded gene universe without proving effective-length or pipeline equivalence, "
+            "so this uncertainty is documented as a quantitative limitation under Exploratory Analysis & "
+            "Pattern Discovery scope."
+        )
+        return Outcome.LIMITATION, qa_msg, base_ev, (qa_msg,)
+
+    # Non-triggered missing Supporting / Scenario-Dependent component -> LIMITATION (never PASS).
+    base_ev["limitation_kind"] = "documentation_gap"
+    base_ev["plausible_quantitative_impact"] = False
+    gap_msg = (
+        f"{component} evidence {ev_status}; no material conflict observed or scenario trigger fired "
+        "(J-02 v0.3 provenance gap recorded)"
+    )
+    return Outcome.LIMITATION, gap_msg, base_ev, (gap_msg,)

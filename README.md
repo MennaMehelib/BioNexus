@@ -2,45 +2,50 @@
 
 **Evidence-driven compatibility and integration engine for human bulk RNA-seq gene-level expression matrices.**
 
-BioNexus V1 evaluates whether heterogeneous bulk RNA-seq gene-level datasets and their sample metadata can be scientifically integrated, explains every admissibility gate and compatibility block with ranked unlock questions, performs permitted integration only for compatible cliques, validates integrated outputs back against immutable source inputs (**V-01**), renders verified HTML5 reports, and packages tamper-evident ZIP bundles.
+BioNexus V1 lets an ordinary user upload one expression matrix and one metadata file per study, automatically retrieves and SHA-256-verifies the default human reference annotation, discovers available GEO/NCBI/SRA provenance, assesses compatibility under the default **Exploratory Analysis & Pattern Discovery** purpose, integrates every scientifically eligible subset cleanly, validates integrated matrices back against immutable inputs (**V-01**), and exports verified TSV, Excel (`.xlsx`), HTML5, and tamper-evident ZIP outputs.
 
 ---
 
-## Scientific Scope & Core Guarantees
+## Product Purpose, Scope, & Scientific Boundaries
 
-### Supported Scope (V1)
-- **Organism:** Human (`Homo sapiens`)
-- **Modality:** Bulk RNA-seq gene-level expression matrices (`.tsv`, `.csv`, `.tsv.gz`) + sample metadata tables
+### Default User Purpose (V1)
+- **Active Automatically (No Selection Required):** **`Exploratory Analysis & Pattern Discovery`** — explore gene-expression patterns, discover shared patterns and differences across studies, and produce a scientifically assessed integrated gene-expression matrix.
+- **Explicit Downstream Non-Claims:** Technical integration does **not** expand V1 into Differential Expression, Machine-Learning Prediction, or Meta-analysis, and does **not** imply automatic validity for pooled statistical inference without appropriate study/batch modeling.
+
+### Supported Inputs & Integration Spaces
+- **Organism & Modality:** Human (`Homo sapiens`) bulk RNA-seq gene-level matrices (`.tsv`, `.csv`, `.tsv.gz`) + sample metadata tables (1 matrix + 1 metadata per study).
+- **Default Reference Annotation:** Automatically resolves or retrieves and SHA-256-verifies NCBI `Human.GRCh38.p13.annot.tsv.gz` (`GRCh38.p13`, supporting Ensembl gene IDs, HGNC symbols, and Entrez GeneIDs) without manual reference selection. Advanced custom annotation upload remains available under Advanced controls.
 - **Integration Spaces:**
-  - `SP-T` (`log2(TPM + c_T)`): admits `TPM` (R4) and length-normalized `RPKM` / `FPKM` (R5; `FPKM-UQ` gated by rule register `T-02 >= 0.2`)
-  - `SP-P` (`log2(CPM + c_P)`): admits raw integer `counts` (R1), `estimated_counts` (R2), and single-scalar-per-sample linear count normalizations `CPM` / `TMM` / `DESeq2` / `UQ` (R3)
-  - `SP-C` (`uncorrected raw integer counts`): admits exact non-negative `int64` `counts` (`R1`) parsed directly from original text tokens without float64 coercion, scaling, library-size closure, log offset, or batch correction (ComBat-seq / `B-03` / `B-04` remain disabled)
-- **Out of Scope (refused fail-closed):** FASTQ / raw reads, single-cell RNA-seq, miRNA/non-coding specialized assays, cross-species integration, clinical prediction, AI-generated scientific decisions, transcript/isoform-level integration, differential expression / enrichment analysis, and disabled batch-correction algorithms (`B-01`–`B-04` / ComBat-seq).
+  - `SP-T` (`log2(TPM + c_T)`): admits `TPM` (`R4`), length-normalized `RPKM` / `FPKM` / `FPKM-UQ` (`R5`, `T-02 >= 0.2`), and unverified `unknown` (`R_UNK`) matrices preserved verbatim without scale assumptions for exploratory analysis.
+  - `SP-P` (`log2(CPM + c_P)`): admits raw integer `counts` (`R1`), `estimated_counts` (`R2`), and single-scalar-per-sample linear count normalizations `CPM` / `TMM` / `DESeq2` / `UQ` (`R3`). Unverified `unknown` matrices are cleanly refused (`NOT_ASSESSABLE`).
+  - `SP-C` (`uncorrected raw integer counts`): admits exact non-negative `int64` `counts` (`R1`) parsed directly from original text tokens without float64 coercion, scaling, library-size closure, log offset, or batch correction. Unverified `unknown` matrices are cleanly refused (`NOT_ASSESSABLE`).
+- **Out of Scope (refused fail-closed):** FASTQ / raw reads, single-cell RNA-seq, miRNA/non-coding specialized assays, cross-species integration, transcript/isoform-level integration, clinical prediction, AI-made scientific decisions, and disabled batch-correction algorithms (`B-01`–`B-04` / ComBat-seq).
 
-### Four Explicit Compatibility Outcomes (J-04)
-1. **`compatible`** — All required study, representation, namespace, annotation, J-02 methodological, and common-tissue checks pass (`passes_integration_gate = true`).
-2. **`compatible_with_warnings`** — Compatible within documented limitations (e.g., Owner-approved tissue-evidence differences) that remain explicitly preserved in manifests and reports (`passes_integration_gate = true`).
-3. **`requires_manual_review`** — Missing methodological evidence (`need_fact`), unapproved adjudication (`need_decision`), or cross-annotation/space mismatch (`not_assessable`); integration gate closes (`passes_integration_gate = false`) and ranked unlock questions are emitted.
-4. **`incompatible`** — Hard scientific blocker (`blocked`), such as disjoint tissues across admitted studies, unsupported representation in the target space, or out-of-scope organism/technology; integration gate closes permanently for that pair/study. Rejection is a valid scientific outcome.
+### Missing Evidence vs. Contradictions & Compatibility Outcomes (`J-04`)
+- **Zero Heuristic Guessing:** BioNexus searches authoritative GEO/NCBI/SRA records (including cryptographic SHA-256 matching against NCBI `rnaseq_counts`) first, never guesses scale from numbers or filenames, and records unverified scale as `unknown/unavailable`.
+- **Missing Evidence Policy:** Unavailable optional/supporting technical evidence does **not** automatically block integration or force ordinary users to answer technical questions they cannot verify; safe paths continue with explicit limitations and provenance (`J-03` `L1`–`L6`). Genuine unsupported assumptions or material contradictions block the affected study or pair while preserving eligible subsets (`partial integration`).
+- **Four Explicit Outcomes (`J-04`):**
+  1. **`compatible`** — All checks pass (`passes_integration_gate = true`).
+  2. **`compatible_with_warnings`** — Eligible within documented provenance/methodological limitations (`passes_integration_gate = true`).
+  3. **`requires_manual_review`** — Unresolved triggered/material decision (`need_fact` / `need_decision` / `not_assessable`); gate closes (`passes_integration_gate = false`) with ranked questions.
+  4. **`incompatible`** — Hard scientific blocker (`blocked`, e.g., disjoint tissues, out-of-scope data, negative values in `SP-T`, or contradicted declared scale); gate closes permanently for that pair/study without blocking separate compatible cliques.
 
-### Non-Negotiable Safety & Provenance Rules
-- **Input Immutability:** Original matrices, metadata, annotations, and decision artifacts are hashed with SHA-256 and never overwritten or modified.
-- **No Silent Value Distortion:** BioNexus never silently zero-fills missing genes, imputes `NA`s, rounds floating-point values, or reconstructs counts from TPM/FPKM/RPKM.
-- **Real-Data Owner Authorization Guard & Trust Boundaries:** Integrating a project with `data_class: "real"` in `integrate` mode fails closed (`EXIT_UNAUTHORIZED = 4` / HTTP `403`) unless explicit `--owner-authorization` text is provided and recorded in `run_manifest.json`. Compatibility-only `assess` runs remain permitted without producing any matrix.
-  - **Web UI (`bionexus ui`):** The local server enforces **server-side dataset origin classification**. Only datasets created server-side via `load-demo` may run as `synthetic`. Any session containing user-uploaded files is locked to `data_class = "real"` server-side (even if a request attempts to submit `data_class: "synthetic"` or omit `data_class`), blocking un-authorized integration with HTTP `403`.
-  - **Local CLI (`bionexus integrate`):** `project.json` treats `data_class` as an explicit local-operator project declaration, assuming trusted local execution of project manifests.
-- **Fail-Closed Export & Windows NTFS Junction Protection:** `export_bundle` verifies `run_dir` integrity (`verify_run`), refuses overwrites, rejects paths inside `run_dir`, and rejects symlinks as well as Windows NTFS directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT` / reparse tags) on `run_dir`, `out_path`, `out_path.parent`, and any descendant directory/file. Repeated `POST /api/.../export` and `GET /.../bundle.zip` Web UI calls re-verify both `run_dir` (`verify_run`) and the cached archive's SHA-256 + internal manifest (`verify_bundle`), failing closed with HTTP `409` if either was modified.
-- **Gated Rules Remain Governed:** Disabled or conditional rules (`T-03`, `G-01`–`G-04` conditional hooks, `N-05`, etc.) stay controlled by `src/bionexus/rules_register.json` and fail closed unless authorized.
+### Safety, Authorization, & Integrity Guarantees
+- **Input Immutability:** Original matrices, metadata, annotations, and decision files are SHA-256 hashed on intake/upload and never modified, rounded, zero-filled, or imputed.
+- **Ordinary User vs. Reserved Dataset Guard:**
+  - **Ordinary User Uploads (`data_class = "user"`):** Sessions uploading user matrices/metadata run both compatibility assessment (`assess`) and permitted integration (`integrate`) directly without unnecessary HTTP `403` blocks, while server-side classification prevents masquerading user uploads as `synthetic` (HTTP `403 DATA_CLASS_MISCLASSIFICATION`).
+  - **Reserved / Governed Real Datasets (`data_class = "real"`):** Reserved project accessions (`A1`–`A6`, `U1`–`U3`, `data/raw/`) continue enforcing explicit Owner authorization (`EXIT_UNAUTHORIZED = 4` / HTTP `403 UNAUTHORIZED_REAL_DATA`).
+- **Fail-Closed Exports & Tamper Protection:** `export_xlsx` and `export_bundle` verify `run_dir` (`verify_run`), enforce symlink and Windows NTFS directory junction guards, self-verify every worksheet and ZIP member (`verify_xlsx`, `verify_bundle`), and re-verify cached downloads before serving (failing closed with HTTP `409` on any modification).
 
 ---
 
-## Fresh-Machine Quick Start & Installation
+## Fresh-Machine Installation & Launch
 
 - **Python:** `>= 3.10`
-- **Core Runtime Dependencies:** `pandas`, `numpy` (Web UI, export, bundle verification, and HTML reporting use only Python standard library modules)
+- **Core Runtime Dependencies:** `pandas`, `numpy` (Web UI HTTP server, XLSX OOXML writer, ZIP bundler, and HTML5 report use Python stdlib)
 - **Test Dependency:** `pytest`
 
-### Launch on a Fresh Machine (Windows PowerShell)
+### Install & Launch (Windows PowerShell)
 ```powershell
 git clone https://github.com/MennaMehelib/BioNexus.git
 cd BioNexus
@@ -51,7 +56,7 @@ pip install .
 bionexus ui
 ```
 
-### Launch on a Fresh Machine (Linux / macOS bash)
+### Install & Launch (Linux / macOS bash)
 ```bash
 git clone https://github.com/MennaMehelib/BioNexus.git
 cd BioNexus
@@ -62,108 +67,44 @@ pip install .
 bionexus ui
 ```
 
-*(Note: in offline environments where `pandas` and `numpy` are already present in the base environment, create the venv with `--system-site-packages` and install with `pip install --no-build-isolation --no-deps .`. For development with `pytest`, install with `pip install -e .[test]`.)*
+*(In offline environments where `pandas` and `numpy` are pre-installed in the base Python, create the venv with `--system-site-packages` and run `pip install --no-build-isolation --no-deps .`. For source-tree execution without installation, add `src` to `PYTHONPATH` and run `python -m bionexus.cli ui`.)*
 
-Or run directly from source without installation by adding `src` to `PYTHONPATH`:
+---
 
+## 8-Page Interactive Web UI Workflow (`bionexus ui`)
+
+Launch with:
 ```bash
-# PowerShell (Windows)
-$env:PYTHONPATH = "D:\BioNexus\src"
-python -m bionexus.cli --help
-
-# bash / zsh (Linux / macOS)
-PYTHONPATH=src python -m bionexus.cli --help
+bionexus ui --host 127.0.0.1 --port 8765 --workspace ./bionexus_ws
 ```
+*(Pass `--no-open` in headless/automated environments.)*
+
+1. **Page 1 — Welcome & Project Overview:** Shows active default `Exploratory Analysis & Pattern Discovery` purpose, V1 boundaries, and session/demo entrypoints.
+2. **Page 2 — Gene Expression Matrix Intake:** Auto-pins the SHA-256-verified default GRCh38.p13 reference, accepts study matrix uploads (1 per study), inspects numeric/orientation/namespace facts without heuristic scale guessing, and runs **Auto-Discover GEO/SRA Evidence** (`GSM -> SRX -> SRR`, `READ_SPEC`, NCBI `rnaseq_counts` SHA-256 check, author-pipeline quarantine).
+3. **Page 3 — Metadata Intake:** Uploads 1 metadata table per study, auto-detects `sample_id`/`tissue`/`condition` columns, verifies exact sample matching, and surfaces Additional Dataset Information cards only when a contradiction or optional refinement arises.
+4. **Page 4 — Compatibility Assessment (`assess`):** Evaluates pairwise compatibility under the default exploratory purpose, displays plain-language outcomes, expandable rule findings (`J-01` T/Q/J grades, `J-02` v0.3 tiers), and ranked unlock items without altering inputs.
+5. **Page 5 — Transformation & Preparation:** Clearly separates active `SP-T`/`SP-P`/`SP-C` steps from disabled batch correction (`B-01`–`B-04`) and deferred V1 rules (`R-03`, `T-04`, `T-05`).
+6. **Page 6 — Integration Workspace (`integrate`):** Confirms every eligible compatible clique (`passes_integration_gate = true`) and executes `V-01`-validated integration (preserving eligible subsets when another study is incompatible).
+7. **Page 7 — Results & Interpretation:** Displays KPIs (`mode/space`, samples × shared genes, `V-01 PASS`), **What Was Performed** vs. **What Was NOT Performed**, interactive integrated matrix preview, **Documented Material Limitations (`J-03` L1–L6)**, exclusions, and sample metadata ledger.
+8. **Page 8 — Export & Downloads:** Generates, self-verifies, and downloads multi-sheet Excel workbooks (`.xlsx`), tamper-evident ZIP bundles (`.zip`), standalone HTML5 reports (`report.html`), and direct TSV/JSON artifacts, plus offline **Reopen & Verify Exported Bundle (.zip)** with `localStorage` session persistence across reloads.
 
 ---
 
 ## CLI Reference
 
-When installed (`pip install -e .`), all commands are available under `bionexus` (or `python -m bionexus.cli`):
-
 ```text
-bionexus {intake,integrate,assess,verify-run,report-html,export,verify-bundle,ui}
+bionexus {intake,assess,integrate,verify-run,report-html,export,export-xlsx,verify-bundle,ui}
 ```
 
-### 1. Study Intake & Representation Verification (`intake`)
-```bash
-bionexus intake \
-  --matrix study_matrix.tsv \
-  --metadata study_metadata.tsv \
-  --metadata-id-column sample_id \
-  --declared organism="Homo sapiens" technology="bulk RNA-seq" level=gene representation=TPM id_type=ensembl_gene \
-  --out ./out/intake_study1
-```
-
-### 2. Compatibility Assessment Only (`assess` — builds no matrix)
-```bash
-bionexus assess project.json --out ./out/run_assess
-```
-
-### 3. Permitted Integration (`integrate` — builds only verified compatible groups)
-```bash
-# Synthetic project
-bionexus integrate project.json --out ./out/run_integrate
-
-# Real-data project (requires explicit Owner authorization)
-bionexus integrate real_project.json --out ./out/run_real --owner-authorization "Owner approval ref ..."
-```
-
-### 4. Verify Run Integrity (`verify-run`)
-Re-checks all output hashes in `run_manifest.json`, group manifests, unexpected files, and input SHA-256 pins:
-```bash
-bionexus verify-run ./out/run_integrate
-```
-
-### 5. Verified Read-Only HTML5 Report (`report-html`)
-Fails closed if `verify-run` does not pass; must write outside `run_dir`:
-```bash
-bionexus report-html ./out/run_integrate --out ./out/report.html
-```
-
-### 6. Hash-Manifested Export Bundle & Verification (`export`, `verify-bundle`)
-Verifies `run_dir`, embeds `report.html` + `bundle_manifest.json` (`bionexus.export_bundle.v1`), writes `.zip` atomically outside `run_dir`, and verifies every member hash:
-```bash
-bionexus export ./out/run_integrate --out ./out/bionexus_bundle.zip
-bionexus verify-bundle ./out/bionexus_bundle.zip
-```
-
-### 7. Local Interactive Web UI (`ui`)
-```bash
-bionexus ui --host 127.0.0.1 --port 8765
-```
-Pass `--no-open` to avoid opening a browser automatically, or `--workspace <dir>` to persist session workspaces at a chosen path.
-
----
-
-## Web UI Workflow (`src/bionexus/web.py`)
-
-The local Web UI uses Python's `ThreadingHTTPServer` and invokes the real BioNexus backend directly:
-1. **Load Reproducible Synthetic Demo** or **Upload Files** (expression matrix, sample metadata, pinned gene annotation, approved metadata decisions JSON) with immutable per-upload storage and SHA-256 pinning. When uploading an annotation, Study ID / Representation / Namespace inputs are automatically disabled; for study matrices/metadata/decisions, a non-empty Study ID is required.
-2. **Run Intake (M1)** per study to inspect a per-check validation table (`Check ID`, `Rule`, `Outcome`, `Decision Basis`, `Limitations`).
-3. **Assess Compatibility (`assess`)** or **Run Permitted Integration (`integrate`)** in `SP-T`, `SP-P`, or uncorrected `SP-C` raw integer counts, displaying KPIs, study admission/exclusion tables, color-coded pairwise compatibility states (`compatible`, `compatible_with_warnings`, `requires_manual_review`, `incompatible`) with expandable scientific findings, `V-01 PASS`/`FAIL` validation status, ranked unlock questions, and exclusions.
-4. **Verify Run**, open the standalone **HTML Report**, and **Export & Download Verified ZIP Bundle**.
-5. **Reopen & Verify Exported Bundle (.zip)** in Section 6 of the Web UI (or run `bionexus verify-bundle <bundle.zip>` from the CLI) to re-verify all member SHA-256 hashes against `bundle_manifest.json` and view the reopened run summary.
-
----
-
-## Reproducible End-to-End Demo
-
-Run the self-contained offline synthetic demo:
-
-```bash
-python scripts/run_demo.py --output-dir ./demo_output
-```
-
-(If `--output-dir` is omitted, a fresh temporary directory is created.)
-
-The demo executes `intake`, `assess`, `integrate`, `verify-run`, `report-html`, `export`, and `verify-bundle` across six synthetic studies plus an out-of-scope mouse dataset:
-- `S1 | S2` -> `compatible`
-- `S1 | S3_WARN` (approved metadata decision with tissue-evidence limitation) -> `compatible_with_warnings`
-- `S1 | S6` (different quantification approach lacking impact evidence) -> `requires_manual_review`
-- `S1 | S_BLOOD` (disjoint tissue `skin` vs `blood`) & mouse intake -> `incompatible`
-- `X1` (raw integer counts in `SP-T`) -> excluded at study admission (`R-05` / `T-01`)
-- Integrates group `G1` (`S1, S2, S3_WARN`, 9 samples × 35 shared genes) with **V-01 PASS**, writes `report.html` and `bionexus_demo_bundle.zip`, passes `verify-bundle`, and proves all 27 input files remain SHA-256 identical.
+- `bionexus intake --matrix m.tsv --metadata md.tsv --declared ... --out ./out/intake`
+- `bionexus assess project.json --out ./out/run_assess`
+- `bionexus integrate project.json --out ./out/run_integrate [--owner-authorization "..."]`
+- `bionexus verify-run ./out/run_integrate`
+- `bionexus report-html ./out/run_integrate --out ./out/report.html`
+- `bionexus export-xlsx ./out/run_integrate --out ./out/bionexus_workbook.xlsx`
+- `bionexus export ./out/run_integrate --out ./out/bionexus_bundle.zip`
+- `bionexus verify-bundle ./out/bionexus_bundle.zip`
+- `bionexus ui [--host 127.0.0.1] [--port 8765] [--workspace DIR] [--no-open]`
 
 ---
 
@@ -171,32 +112,22 @@ The demo executes `intake`, `assess`, `integrate`, `verify-run`, `report-html`, 
 
 | Exit Code | Constant | Meaning |
 |---:|---|---|
-| `0` | `EXIT_OK` | Valid completed run (or verified report/bundle) |
-| `1` | `EXIT_INTERNAL` | Internal failure, including V-01 validation failure |
+| `0` | `EXIT_OK` | Valid completed run (or verified report/workbook/bundle) |
+| `1` | `EXIT_INTERNAL` | Internal failure, including `V-01` validation failure |
 | `2` | `EXIT_INVALID` | Invalid project schema, missing file, input hash mismatch, or bad CLI args |
 | `3` | `EXIT_NO_GROUP` | Valid run, but compatibility gates left no group eligible for integration |
-| `4` | `EXIT_UNAUTHORIZED` | `data_class: "real"` integration refused without Owner authorization |
-| `5` | `EXIT_VERIFY_FAILED` | `verify-run`, `verify-bundle`, or `export`/`report-html` verification failed |
+| `4` | `EXIT_UNAUTHORIZED` | Governed `data_class: "real"` integration refused without Owner authorization |
+| `5` | `EXIT_VERIFY_FAILED` | `verify-run`, `verify-bundle`, `export-xlsx`, or `export`/`report-html` verification failed |
 
 ---
 
-## Testing & Coverage
+## Testing, Coverage, & Governance Checks
 
-Run the full test suite (with `PYTHONPATH=src` if not editable-installed):
+- **Full test suite:** `pytest -q -rs` (expects 5 platform skips on unprivileged Windows: 2 POSIX `chmod 000` + 3 Windows symlink privilege checks)
+- **Offline synthetic demo:** `python scripts/run_demo.py --output-dir ./demo_output`
+- **Rule coverage gates (`AC8` + `25 ACCEPT_M1`):** `python scripts/coverage_report.py --json`
+- **Read-only governance & pre-freeze integrity check:** `python -B scripts/verify_v1_prefreeze.py --json`
 
-```bash
-pytest -q -rs
-```
-
-Run the M1 rule coverage report (AC8 gate):
-
-```bash
-python scripts/coverage_report.py
-```
-
-### Known V1 Limitations
-- **Disabled batch correction (`B-03` / `B-04` / ComBat-seq):** While uncorrected `SP-C` raw `int64` count integration is supported, batch-correction execution (`B-01`–`B-04` / ComBat-seq) remains disabled in V1 until `E-BATCH` and Set B validation pass.
-- **Local CLI `data_class` trust boundary:** While the Web UI prevents caller-supplied `data_class="synthetic"` misclassification via server-side origin tracking, local CLI `project.json` files rely on the operator's local `data_class` declaration.
-- **Windows platform test skips (4 expected skips):** POSIX `chmod 000` permissions tests (2) and Windows symlink privilege `WinError 1314` tests (2) skip cleanly on unprivileged Windows hosts.
-- **Branch & Governance History:** Full V1 CLI wiring (`integrate`, `assess`, `verify-run`, `report-html`, `export`, `verify-bundle`, `ui`) and V1 release modules were completed on `implementation/m1-intake` (superseding the earlier Stage S2 `assess`/`verify-run`-only product CLI scope), while preserving `main`, protected T1.7 metadata/duplicate modules (`metadata.py`, `duplicates.py`, `test_metadata.py`, `test_duplicates.py`), and frozen `F01`–`F31` fixtures untouched.
-- **Real-study governance:** Real public datasets (e.g., `A3`/`A6`) carry strict historical provenance boundaries recorded in [BIONEXUS_RECORD.md](BIONEXUS_RECORD.md); integration requires explicit Owner authorization and satisfied S3/J-02/metadata decision bindings.
+### V1 Governance Posture
+- **Active Owner-Approved Policy:** Default `Exploratory Analysis & Pattern Discovery` purpose (`OWNER-V1-DEFAULT-PURPOSE-AND-MISSING-EVIDENCE`), `J-02` v0.3 (`AMEND-V1-J02-0.3`), and V1 governance alignment retiring legacy `OD-4`/`OD-3` delivery blockers without fabricating external approvals (`OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08`; historical `OD-3`/`OD-4` `approved_by: null` preserved cleanly in `V1_GOVERNANCE_DECISIONS.json`).
+- **Intentionally Disabled / Deferred in V1:** Automatic batch correction (`B-01`–`B-04` / ComBat-seq per `OD-1`), `R-03` (constant-sum), `T-04`/`R-04` (log inversion), `T-05` (cross-space length bridge), and post-V1 empirical validation (`Set B`, `E-OFFSET`, `E-BATCH`).

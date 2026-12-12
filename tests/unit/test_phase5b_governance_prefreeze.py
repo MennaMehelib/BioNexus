@@ -53,11 +53,14 @@ def test_phase5b_P_governance_manifest_preregistration_and_lockfiles_pass():
     assert rep["governance_manifest"]["status"] == "PASS"
     assert rep["set_b_preregistration"]["status"] == "PASS"
     assert rep["set_b_preregistration"]["data_access_status"] == "metadata_policy_only_no_datasets_opened"
-    # Honest isolation of external pending approvals (OD-3 and OD-4 never fabricated)
-    assert sorted(rep["external_pending_approvals"]) == [
+    # Legacy OD-3 and OD-4 V1 delivery blockers cleanly retired by Owner decision (approved_by stays null)
+    assert rep["external_pending_approvals"] == []
+    assert sorted(rep["governance_manifest"]["superseded_legacy_gates"]) == [
         "od3_unseen_accession_resolution",
         "od4_supervisor_review_and_j03_freeze",
     ]
+    assert rep["governance_baselines"]["od3_unseen_accession_resolution"]["status"] == "SUPERSEDED_BY_OWNER"
+    assert rep["governance_baselines"]["od4_supervisor_review_and_j03_freeze"]["status"] == "SUPERSEDED_BY_OWNER"
     assert rep["not_verifiable_items"] == ["v1_0_freeze_tag"]
 
 

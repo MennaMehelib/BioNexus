@@ -43,15 +43,41 @@ EXIT_VERIFY_FAILED = 5      # verify-run found a mismatch
 
 _TOP_KEYS = {"schema", "data_class", "mode", "space", "offset_c_T", "offset_c_P", "annotation", "studies",
              "description"}
-_STUDY_KEYS = {"study_id", "matrix", "metadata", "representation", "representation_citation",
-               "id_namespace", "quantifier_family", "universe_citation", "read_assignment",
-               "read_assignment_citation", "j02_claims", "j02_claims_file", "s3_evidence"}
+_STUDY_KEYS = {
+    "study_id", "matrix", "metadata", "representation", "representation_citation",
+    "id_namespace", "quantifier_family", "universe_citation", "read_assignment",
+    "read_assignment_citation", "j02_claims", "j02_claims_file", "s3_evidence",
+    "filtered_tpm_universe", "biological_model_type", "cell_line_or_model",
+    "estimand_class", "counting_semantics", "representation_verification_layer",
+    "matrix_provenance_status", "effective_length_class", "r5_diagnostics_override",
+    "policy_triggers", "discovery_provenance",
+}
 _FILE_KEYS = {"path", "sha256"}
 _META_KEYS = {"path", "sha256", "sample_column", "tissue_column", "condition_column", "donor_column", "decisions"}
 _ANN_KEYS = {"path", "sha256", "release", "gene_id_column", "symbol_column", "entrez_column"}
 _CLAIM_FIELDS = {f.name for f in dataclasses.fields(ComponentClaim)}
 _TUPLE_FIELDS = {f.name for f in dataclasses.fields(ComponentClaim)
                  if str(f.type).startswith("tuple")}
+
+
+_RESERVED_ACCESSIONS = frozenset({
+    "GSE13355", "GSE30999", "GSE54456", "GSE41663", "GSE63979", "GSE67785",
+    "GSE52471", "GSE121212", "GSE205748",
+})
+
+
+def is_reserved_dataset_identifier(*values: object) -> bool:
+    """True when any study ID or file path matches reserved project A1-A6, U1-U3, or data/raw."""
+    for val in values:
+        if not val:
+            continue
+        text = str(val).replace("\\", "/")
+        upper = text.upper()
+        if any(acc in upper for acc in _RESERVED_ACCESSIONS):
+            return True
+        if "/DATA/RAW/" in upper or upper.startswith("DATA/RAW/"):
+            return True
+    return False
 
 
 class ProjectError(ValueError):
@@ -254,8 +280,8 @@ def load_project(project_path: Path, out_dir: Path, *,
     _keys(doc, _TOP_KEYS, "project")
     if doc.get("schema") != SCHEMA:
         raise ProjectError(f"project.schema must be '{SCHEMA}'")
-    if doc.get("data_class") not in {"synthetic", "real"}:
-        raise ProjectError("project.data_class must be 'synthetic' or 'real'")
+    if doc.get("data_class") not in {"synthetic", "user", "real"}:
+        raise ProjectError("project.data_class must be 'synthetic', 'user', or 'real'")
     if doc.get("mode", "integrate") not in {"integrate", "assess"}:
         raise ProjectError("project.mode must be 'integrate' or 'assess'")
     space = doc.get("space", "SP-T")
@@ -333,6 +359,31 @@ def load_project(project_path: Path, out_dir: Path, *,
             claims, claims_source = _claims(base, st, sid)
             if claims_source:
                 record["j02_claims_file"] = claims_source
+
+        filtered_tpm = st.get("filtered_tpm_universe", False)
+        if not isinstance(filtered_tpm, bool):
+            raise ProjectError(f"{sid}.filtered_tpm_universe must be a boolean")
+        for opt_str in ("biological_model_type", "cell_line_or_model", "estimand_class",
+                        "representation_verification_layer", "matrix_provenance_status",
+                        "effective_length_class"):
+            val = st.get(opt_str)
+            if val is not None and (not isinstance(val, str) or not val.strip()):
+                raise ProjectError(f"{sid}.{opt_str} must be a non-empty string when provided")
+        counting_sem = st.get("counting_semantics") or {}
+        if not isinstance(counting_sem, dict):
+            raise ProjectError(f"{sid}.counting_semantics must be an object")
+        r5_ov = st.get("r5_diagnostics_override") or {}
+        if not isinstance(r5_ov, dict):
+            raise ProjectError(f"{sid}.r5_diagnostics_override must be an object")
+        pol_trig = st.get("policy_triggers") or {}
+        if not isinstance(pol_trig, dict):
+            raise ProjectError(f"{sid}.policy_triggers must be an object")
+        disc_prov = st.get("discovery_provenance")
+        if disc_prov is not None:
+            if not isinstance(disc_prov, dict):
+                raise ProjectError(f"{sid}.discovery_provenance must be an object")
+            record["discovery_provenance"] = disc_prov
+
         try:
             uploads.append(StudyUpload(
                 study_id=sid, matrix_path=m_path,
@@ -345,7 +396,18 @@ def load_project(project_path: Path, out_dir: Path, *,
                 read_assignment_citation=st.get("read_assignment_citation"),
                 sample_column=sample_col, tissue_column=tissue_col, condition_column=cond_col,
                 donor_column=donor_col,
-                j02_claims=claims, metadata_limitations=meta_limitations))
+                j02_claims=claims, metadata_limitations=meta_limitations,
+                filtered_tpm_universe=filtered_tpm,
+                biological_model_type=st.get("biological_model_type"),
+                cell_line_or_model=st.get("cell_line_or_model"),
+                estimand_class=st.get("estimand_class"),
+                counting_semantics=counting_sem,
+                representation_verification_layer=st.get("representation_verification_layer"),
+                matrix_provenance_status=st.get("matrix_provenance_status"),
+                effective_length_class=st.get("effective_length_class"),
+                r5_diagnostics_override=r5_ov,
+                policy_triggers=pol_trig,
+            ))
         except TypeError as exc:
             raise ProjectError(f"{sid}: {exc}") from None
         inputs.append(record)
@@ -374,11 +436,17 @@ def run_project(project_path: Path, out_dir: Path, *, mode: str | None = None,
     mode = mode or project["mode"]
     if mode not in {"integrate", "assess"}:
         raise ProjectError("mode must be 'integrate' or 'assess'")
-    if project["data_class"] == "real" and mode == "integrate" and not (
+    reserved_matched = any(
+        is_reserved_dataset_identifier(
+            u.study_id, u.matrix_path, u.metadata_path, project["annotation"].path,
+        )
+        for u in project["uploads"]
+    )
+    if (project["data_class"] == "real" or (project["data_class"] == "user" and reserved_matched)) and mode == "integrate" and not (
             owner_authorization and owner_authorization.strip()):
         shutil.rmtree(out_dir, ignore_errors=True)
         raise UnauthorizedRealData(
-            "real-data integration requires an explicit Owner authorization "
+            "governed/reserved real-data integration requires an explicit Owner authorization "
             "(--owner-authorization); use mode 'assess' for compatibility-only runs")
     extra = {"project": {"path": project["project_path"], "sha256": project["project_sha256"],
                          "data_class": project["data_class"], "mode": mode},

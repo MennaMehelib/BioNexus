@@ -283,9 +283,15 @@ def _report(summary, runs, pairs, plan, groups, failures, questions) -> str:
             k = (item["code"], item["rule_id"], item["status"], item["reason"])
             j03_items[k] = item
     if j03_items:
+        j03_cat_status = "owner_approved_v1_active"
+        for g in (groups or plan.get("groups") or []):
+            st = (g.get("j03_limitations") or {}).get("catalogue_validation_status")
+            if st:
+                j03_cat_status = str(st)
+                break
         lines += [
             "",
-            "### Structured Material Limitations (J-03; catalogue validation status: pending_od4_supervisor_review)",
+            f"### Structured Material Limitations (J-03; catalogue validation status: {j03_cat_status})",
             "",
         ]
         for k in sorted(j03_items):

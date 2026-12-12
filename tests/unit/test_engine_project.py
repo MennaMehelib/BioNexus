@@ -37,7 +37,7 @@ def cli_main(argv):
 
 def test_product_cli_exposes_only_scoped_engine_commands(capsys):
     assert product_main(["--help"]) == 0
-    assert "{intake,integrate,assess,verify-run,report-html,export,verify-bundle,ui}" in capsys.readouterr().out
+    assert "{intake,integrate,assess,verify-run,report-html,export,export-xlsx,verify-bundle,ui}" in capsys.readouterr().out
     assert product_main(["integrate"]) == 2
 
 
@@ -179,6 +179,20 @@ def test_real_data_integration_requires_owner_authorization(fx, tmp_path):
     manifest = json.loads((tmp_path / "r3" / "run_manifest.json").read_text())
     assert manifest["owner_authorization"] == "test authorization"
 
+    # Ordinary user datasets (data_class='user') integrate without Owner authorization;
+    # reserved project accessions (e.g. GSE54456) still enforce Owner authorization.
+    (tmp_path / "u").mkdir()
+    user_proj = _project(fx, tmp_path / "u", keep={"S1", "S2"}, data_class="user")
+    assert cli_main(["integrate", str(user_proj), "--out", str(tmp_path / "r_user")]) == EXIT_OK
+    (tmp_path / "res").mkdir()
+    reserved_proj = _project(
+        fx, tmp_path / "res", keep={"S1", "S2"}, data_class="user",
+        edit=lambda d: d["studies"][0].update(study_id="GSE54456_A3"),
+    )
+    assert cli_main(["integrate", str(reserved_proj), "--out", str(tmp_path / "r_res")]) == EXIT_UNAUTHORIZED
+    assert cli_main(["integrate", str(reserved_proj), "--out", str(tmp_path / "r_res_ok"),
+                     "--owner-authorization", "Owner reserved A3 release"]) == EXIT_OK
+
 
 # ---------- output / provenance integrity ----------
 
@@ -269,10 +283,13 @@ def test_claims_file_with_purpose_specific_keys(fx, tmp_path):
         s1.pop("j02_claims")
         s1["j02_claims_file"] = {"path": str(cf), "sha256": sha(cf)}
     project = _project(fx, tmp_path, keep={"S1", "S2"}, edit=edit)
-    assert cli_main(["integrate", str(project), "--out", str(tmp_path / "run")]) == EXIT_NO_GROUP
+    # AMEND-V1-J02-0.3: P2-only key resolves J02-P2.source_annotation as PASS, while missing
+    # non-triggered J02-P1.source_annotation emits LIMITATION (not PASS and not blocking).
+    assert cli_main(["integrate", str(project), "--out", str(tmp_path / "run")]) == EXIT_OK
     comp = json.loads((tmp_path / "run" / "compatibility.json").read_text())[0]
-    open_ids = {r["check_id"] for r in comp["records"] if r["outcome"] != "pass"}
-    assert open_ids == {"J02-P1.source_annotation"}          # P2 resolved, P1 lacks a claim
+    assert comp["state"] == "compatible_with_warnings"
+    non_pass = {r["check_id"]: r["outcome"] for r in comp["records"] if r["outcome"] != "pass"}
+    assert non_pass == {"J02-P1.source_annotation": "limitation"}          # P2 resolved, P1 emits limitation
 
 
 # ---------- Stage 1 review fixes ----------

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
 
 import pandas as pd
 
@@ -12,7 +12,9 @@ from ..j02 import ComponentClaim
 from ..records import AssessmentRecord
 
 # Declared representation -> representation class admissible to SP-T (design §4).
-SPT_REPRESENTATIONS = {"TPM": "R4", "RPKM": "R5", "FPKM": "R5", "FPKM-UQ": "R5"}
+# "unknown" (R_UNK) is permitted strictly for non-blocking exploratory SP-T preservation when scale
+# is unavailable after authoritative search; SP-C continues to require verified R1 raw counts.
+SPT_REPRESENTATIONS = {"TPM": "R4", "RPKM": "R5", "FPKM": "R5", "FPKM-UQ": "R5", "unknown": "R_UNK"}
 # FPKM-UQ is admitted by T-02 v0.2 only (Owner-approved amendment, effective when the
 # rule register records T-02 >= 0.2). Below that version it is refused, never run.
 T02_V02_REPRESENTATIONS = {"FPKM-UQ"}
@@ -74,6 +76,17 @@ class StudyUpload:
     # Owner-approved evidence limitations carried by a metadata decision (e.g. body site,
     # biopsy type, preservative); reported, never used to change values or samples.
     metadata_limitations: tuple[str, ...] = ()
+    # Package 1 (AMEND-V1-J02-0.3): optional provenance, estimand, model & TPM universe declarations
+    filtered_tpm_universe: bool = False
+    biological_model_type: str | None = None
+    cell_line_or_model: str | None = None
+    estimand_class: str | None = None
+    counting_semantics: Mapping[str, Any] = field(default_factory=dict)
+    representation_verification_layer: str | None = None
+    matrix_provenance_status: str | None = None
+    effective_length_class: str | None = None
+    r5_diagnostics_override: Mapping[str, Any] = field(default_factory=dict)
+    policy_triggers: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

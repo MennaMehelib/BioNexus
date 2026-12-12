@@ -34,7 +34,7 @@ def test_cli_full_pipeline_assess_integrate_verify_html_export(tmp_path, capsys)
     html_out = tmp_path / "report.html"
     assert cli_main(["report-html", str(integ_dir), "--out", str(html_out)]) == EXIT_OK
     assert html_out.is_file()
-    assert "BioNexus V1 Compatibility" in html_out.read_text(encoding="utf-8")
+    assert "BioNexus Compatibility" in html_out.read_text(encoding="utf-8")
 
     bundle_out = tmp_path / "export_bundle.zip"
     assert cli_main(["export", str(integ_dir), "--out", str(bundle_out)]) == EXIT_OK

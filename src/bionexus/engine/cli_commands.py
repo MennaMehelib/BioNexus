@@ -11,7 +11,7 @@ from .project import (EXIT_INTERNAL, EXIT_INVALID, EXIT_OK, EXIT_UNAUTHORIZED,
                       EXIT_VERIFY_FAILED, ProjectError, UnauthorizedRealData, run_project,
                       verify_run)
 
-COMMANDS = ("integrate", "assess", "verify-run", "report-html", "export", "verify-bundle")
+COMMANDS = ("integrate", "assess", "verify-run", "report-html", "export", "export-xlsx", "verify-bundle")
 
 
 def register(sub, commands=COMMANDS) -> None:
@@ -39,6 +39,10 @@ def register(sub, commands=COMMANDS) -> None:
         x = sub.add_parser("export", help="Verify a run and write a hash-manifested zip bundle")
         x.add_argument("run_dir")
         x.add_argument("--out", required=True, help="New .zip path")
+    if "export-xlsx" in commands:
+        xl = sub.add_parser("export-xlsx", help="Verify a run and write a multi-sheet Excel (.xlsx) workbook")
+        xl.add_argument("run_dir")
+        xl.add_argument("--out", required=True, help="New .xlsx path (outside the run directory)")
     if "verify-bundle" in commands:
         b = sub.add_parser("verify-bundle", help="Re-check every member of an export bundle")
         b.add_argument("bundle")
@@ -53,7 +57,7 @@ def dispatch(args) -> int:
             return EXIT_INVALID
         print(json.dumps(report, indent=2))
         return EXIT_OK if report["passed"] else EXIT_VERIFY_FAILED
-    if args.command in ("report-html", "export", "verify-bundle"):
+    if args.command in ("report-html", "export", "export-xlsx", "verify-bundle"):
         return _dispatch_export(args)
     mode = "integrate" if args.command == "integrate" else "assess"
     try:
@@ -74,11 +78,16 @@ def dispatch(args) -> int:
 
 def _dispatch_export(args) -> int:
     from .export import ExportError, export_bundle, render_html, verify_bundle
+    from .xlsx_export import export_xlsx
     try:
         if args.command == "verify-bundle":
             report = verify_bundle(Path(args.bundle))
             print(json.dumps(report, indent=2))
             return EXIT_OK if report["passed"] else EXIT_VERIFY_FAILED
+        if args.command == "export-xlsx":
+            result = export_xlsx(Path(args.run_dir), Path(args.out))
+            print(json.dumps(result, indent=2))
+            return EXIT_OK
         if args.command == "export":
             result = export_bundle(Path(args.run_dir), Path(args.out))
             print(json.dumps({k: v for k, v in result.items() if k != "run_verification"},

@@ -26,6 +26,7 @@ from .model import PinnedAnnotation
 
 _ENTREZ = re.compile(r"^[1-9][0-9]*$", re.ASCII)
 _ENSG = re.compile(r"^(ENSG[0-9]{11})(?:\.[0-9]+)?$", re.ASCII)
+_SHA256 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,15 @@ class EntrezMappingResult:
     annotation_pairs: int
     annotation_rows_skipped: int
     one_to_many: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TableMappingResult:
+    """Result for ensembl_gene / symbol mapping on a pinned TSV annotation."""
+    mapping: dict[str, str]
+    unresolved: dict[str, str]
+    annotation_rows_skipped: int
+    namespace: str
 
 
 def _sha256(path: Path) -> str:
@@ -102,11 +112,91 @@ def map_entrez_ids(labels: Iterable[str], annotation: PinnedAnnotation) -> Entre
     return EntrezMappingResult(mapping, unresolved, pairs, skipped, one_to_many)
 
 
+def _map_tsv_ensembl_or_symbol(
+    labels: Iterable[str], annotation: PinnedAnnotation, namespace: str
+) -> TableMappingResult:
+    """Map exact Ensembl gene IDs or gene symbols using a pinned TSV/TSV.gz table.
+
+    Skips annotation rows whose Ensembl cross-reference cell is empty (e.g.
+    Entrez-only rows in NCBI's Human.GRCh38.p13.annot.tsv.gz), while strictly
+    rejecting any non-empty malformed or non-human Ensembl identifier.
+    """
+    if namespace not in {"ensembl_gene", "symbol"}:
+        raise ValueError("namespace must be 'ensembl_gene' or 'symbol'")
+    if not isinstance(annotation.release, str) or not annotation.release.strip():
+        raise ValueError("annotation_release must identify a pinned release")
+    if not isinstance(annotation.sha256, str) or not _SHA256.fullmatch(annotation.sha256):
+        raise ValueError("expected_sha256 must be a lowercase SHA-256 digest")
+    path = Path(annotation.path)
+    if _sha256(path) != annotation.sha256:
+        raise ValueError("annotation resource SHA-256 does not match the pinned digest")
+    ids: dict[str, str] = {}
+    symbols: dict[str, set[str]] = {}
+    skipped = 0
+    with _open_text(path) as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        cols = reader.fieldnames or []
+        if annotation.gene_id_column not in cols or annotation.symbol_column not in cols:
+            raise ValueError("annotation resource lacks required gene ID or symbol columns")
+        for row in reader:
+            raw_id = (row.get(annotation.gene_id_column) or "").strip()
+            if not raw_id:
+                skipped += 1
+                continue
+            found = _ENSG.fullmatch(raw_id)
+            if not found:
+                raise ValueError("annotation resource contains a non-human Ensembl gene identifier")
+            canonical = found.group(1)
+            prior = ids.get(canonical)
+            if prior is not None and prior != raw_id:
+                raise ValueError("annotation resource has duplicate canonical gene IDs")
+            ids[canonical] = raw_id
+            raw_symbol = (row.get(annotation.symbol_column) or "").strip()
+            if raw_symbol:
+                symbols.setdefault(raw_symbol, set()).add(canonical)
+            raw_alias = (row.get("gene_alias") or "").strip()
+            if raw_alias:
+                symbols.setdefault(raw_alias, set()).add(canonical)
+
+    mapped: dict[str, str] = {}
+    unresolved: dict[str, str] = {}
+    seen: set[str] = set()
+    for value in labels:
+        if not isinstance(value, str) or not value:
+            unresolved[str(value)] = "missing_or_non_string_feature_id"
+            continue
+        if value in seen:
+            mapped.pop(value, None)
+            unresolved[value] = "duplicate_source_feature_id"
+            continue
+        seen.add(value)
+        if namespace == "ensembl_gene":
+            match = _ENSG.fullmatch(value)
+            if match and match.group(1) in ids:
+                mapped[value] = match.group(1)
+            else:
+                unresolved[value] = "not_in_pinned_annotation"
+        else:
+            if value.endswith("_PAR_Y"):
+                unresolved[value] = "PAR_Y_suffix_requires_explicit_annotation_mapping"
+                continue
+            targets = symbols.get(value, set())
+            if len(targets) == 1:
+                mapped[value] = next(iter(targets))
+            elif not targets:
+                unresolved[value] = "symbol_not_in_pinned_annotation"
+            else:
+                unresolved[value] = "ambiguous_symbol_in_pinned_annotation"
+    return TableMappingResult(mapped, unresolved, skipped, namespace)
+
+
 def map_ids(labels: list[str], annotation: PinnedAnnotation, namespace: str):
     """Return an object with `.mapping` and `.unresolved` for any supported namespace."""
     if namespace == "entrez_gene":
         return map_entrez_ids(labels, annotation)
-    return map_feature_ids(labels, annotation.path, annotation_release=annotation.release,
-                           expected_sha256=annotation.sha256, namespace=namespace,
-                           gene_id_column=annotation.gene_id_column,
-                           symbol_column=annotation.symbol_column)
+    if Path(annotation.path).name.lower().endswith((".gtf", ".gtf.gz")):
+        return map_feature_ids(labels, annotation.path, annotation_release=annotation.release,
+                               expected_sha256=annotation.sha256, namespace=namespace,
+                               gene_id_column=annotation.gene_id_column,
+                               symbol_column=annotation.symbol_column)
+    return _map_tsv_ensembl_or_symbol(labels, annotation, namespace)

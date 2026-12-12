@@ -83,6 +83,10 @@ def prepare_spp_study(upload: StudyUpload, annotation: PinnedAnnotation) -> Stud
                                "input hashes recorded"))
 
     # Representation admissibility for SP-P (T-01 eligibility; D6; T-07; R-02).
+    if rep == "unknown":
+        return _exclude_study(run, "T-07", Outcome.NOT_ASSESSABLE,
+                              "declared representation 'unknown' is unverified/unavailable: not admissible to SP-P",
+                              "verify or declare counts (R1), estimated_counts (R2), or per-sample CPM/TMM/DESeq2/UQ (R3); unverified unknown matrices enter exploratory SP-T")
     if rep in SPT_REPRESENTATIONS:
         return _exclude_study(run, "T-01", Outcome.NOT_ASSESSABLE,
                               f"declared representation '{rep}' is length-normalized (R4/R5): "

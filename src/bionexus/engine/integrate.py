@@ -103,7 +103,8 @@ def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
     tissues = set.intersection(*(runs[s].tissues() for s in studies))
     if not tissues:
         raise GroupError("no tissue shared by every study in the group")
-    shared = sorted(set.intersection(*(runs[s].genes for s in studies)))
+    study_genes = {s: runs[s].genes for s in studies}
+    shared = sorted(set.intersection(*(study_genes[s] for s in studies)))
     if not shared:
         raise GroupError("no shared genes; no integrated matrix can be produced")
     ledger, exclusions, blocks = [], [], []
@@ -144,8 +145,8 @@ def build_group(studies: list[str], runs: dict[str, StudyRun], offset: float):
     else:
         logged = pd.DataFrame(log2_offset(linear.to_numpy(dtype=np.float64), offset),
                               index=linear.index, columns=linear.columns)
-    union = sorted(set().union(*(runs[s].genes for s in studies)))
-    presence = pd.DataFrame({s: [g in runs[s].genes for g in union] for s in studies},
+    union = sorted(set().union(*(study_genes[s] for s in studies)))
+    presence = pd.DataFrame({s: [g in study_genes[s] for g in union] for s in studies},
                             index=union)
     presence.index.name = "gene_id"
     return logged, linear, presence, ledger, exclusions
@@ -229,7 +230,7 @@ def recompute_from_sources(studies: list[str], runs: dict[str, StudyRun], offset
             total = column_total(col)
             if total != closure[sample]["original_sum"]:
                 raise AssertionError(f"V-01: {column} total differs from the run record")
-            if run.space == "SP-T" and run.representation_class == "R4" \
+            if run.space == "SP-T" and run.representation_class in {"R4", "R_UNK"} \
                     and closure[sample]["factor"] == 1.0 \
                     and closure[sample]["action"].startswith("unchanged"):
                 closed = col.copy()
@@ -376,9 +377,13 @@ def grade_j01(
     annotations = {runs[s].annotation.sha256 for s in studies}
     reps = {runs[s].representation for s in studies}
 
-    tech_records = [r for r in records if r.rule_id in {"M-03", "J-01"} and r.check_id != "M-03.tissue_evidence"]
+    tech_records = [r for r in records if r.rule_id in {"M-03", "M-01", "J-01"} and r.check_id not in {"M-03.tissue_evidence", "M-03.biological_model"}]
     has_reclosure = any(
-        str(c.get("action", "")).startswith("reclosed")
+        str(c.get("action", "")).startswith(("reclosed", "re-closed"))
+        for s in studies for c in runs[s].closure
+    )
+    has_t02_conversion = any(
+        str(c.get("action", "")).startswith("T-02")
         for s in studies for c in runs[s].closure
     )
     has_n03 = any(bool(runs[s].n03_decisions) for s in studies)
@@ -395,20 +400,24 @@ def grade_j01(
         and not any(r.check_id == "M-03.common_tissue" and r.outcome is Outcome.NEED_FACT for r in tech_records)
     ):
         t_grade = "incompatible"
-        t_basis = "no common tissue across studies (M-03.common_tissue blocked)"
+        t_basis = "blocked technical admissibility (M-01/M-03)"
     elif (
         any(r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE} for r in tech_records)
         or len(spaces) != 1
         or len(annotations) != 1
     ):
         t_grade = "needs_review"
-        t_basis = "different spaces/annotations or unconfirmed tissue label mapping"
-    elif len(reps) > 1 or has_reclosure or has_n03:
+        t_basis = "different spaces/annotations or unconfirmed biological model/tissue label mapping"
+    elif len(reps) > 1 or "unknown" in reps or has_reclosure or has_t02_conversion or has_n03:
         reasons = []
         if len(reps) > 1:
             reasons.append(f"harmonized representations {', '.join(sorted(r or '' for r in reps))}")
+        if "unknown" in reps:
+            reasons.append("unverified/unknown expression scale preserved verbatim for exploratory analysis")
         if has_reclosure:
             reasons.append("per-sample R-05 universe re-closure")
+        if has_t02_conversion:
+            reasons.append("deterministic T-02 TPM closure")
         if has_n03:
             reasons.append("N-03 many-to-one identifier resolution")
         t_grade = "conditional"
@@ -417,23 +426,68 @@ def grade_j01(
         t_grade = "compatible"
         t_basis = "same space, pinned annotation, common tissue, and identical representation without conversion"
 
-    # Q: Quantitative and methodological comparability (J-02, R-05, tissue-evidence, mixed representations)
+    # Q: Quantitative and methodological comparability (decoupled from evidence_completeness, T-02 alone, and L5 alone)
     j02_records = [r for r in records if r.rule_id == "J-02"]
+    r5_pair_records = [r for r in records if r.check_id == "R-05.shared_universe"]
+    m03_model_records = [r for r in records if r.check_id in {"M-03.tissue_evidence", "M-03.biological_model"}]
+    unavailable_components = sorted({
+        str(r.evidence.get("component"))
+        for r in j02_records
+        if isinstance(r.evidence, dict)
+        and r.evidence.get("evidence_status") in {"unavailable", "partially_supported", "indirect"}
+        and r.evidence.get("component")
+    })
+    partial_j02 = bool(unavailable_components) or any(
+        isinstance(r.evidence, dict) and r.evidence.get("limitation_kind") == "documentation_gap"
+        for r in j02_records
+    ) or any(
+        r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE}
+        for r in j02_records
+    )
+    evidence_completeness = "partial" if partial_j02 else "complete"
+
+    j02_impact_limitations = sorted({
+        r.decision_basis
+        for r in j02_records
+        if r.outcome is Outcome.LIMITATION
+        and (
+            not isinstance(r.evidence, dict)
+            or bool(r.evidence.get("plausible_quantitative_impact", r.evidence.get("limitation_kind") != "documentation_gap"))
+        )
+    })
+    open_q_records = [
+        r for r in (j02_records + r5_pair_records)
+        if r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE}
+    ]
+    blocked_q_records = [r for r in (j02_records + r5_pair_records) if r.outcome is Outcome.BLOCKED]
+
+    has_r6_na_loss = any(
+        r.rule_id == "R-06" and r.outcome is Outcome.LIMITATION
+        for s in studies for r in runs[s].records
+    )
+    # Note: M-03 L5 cell-line heterogeneity (M-03.biological_model) & T-02 alone do not downgrade Q unless
+    # plausible quantitative impact exists; M-03.tissue_evidence nuances and R-06 NA universe loss do condition Q.
     tissue_ev_records = [r for r in records if r.check_id == "M-03.tissue_evidence"]
-    j02_limitations = sorted({r.decision_basis for r in j02_records if r.outcome is Outcome.LIMITATION})
-    if any(r.outcome is Outcome.BLOCKED for r in j02_records):
+    model_quant_impact = bool(tissue_ev_records) or has_r6_na_loss or any(
+        r.check_id == "M-03.biological_model"
+        and isinstance(r.evidence, dict)
+        and bool(r.evidence.get("plausible_quantitative_impact", False))
+        for r in m03_model_records
+    )
+
+    if blocked_q_records:
         q_grade = "incompatible"
-        q_basis = "blocked J-02 methodological comparability check"
-    elif any(r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE} for r in j02_records):
-        open_ids = sorted({r.check_id for r in j02_records if r.outcome in {Outcome.NEED_FACT, Outcome.NEED_DECISION, Outcome.NOT_ASSESSABLE}})
+        q_basis = "blocked quantitative/universe compatibility check"
+    elif open_q_records:
+        open_ids = sorted({r.check_id for r in open_q_records})
         q_grade = "not_assessable"
-        q_basis = f"open J-02 evidence required: {', '.join(open_ids)}"
-    elif j02_limitations or tissue_ev_records or has_r5_limit or has_reclosure or len(reps) > 1 or has_n03_step3:
+        q_basis = f"open quantitative/methodological evidence required: {', '.join(open_ids)}"
+    elif j02_impact_limitations or model_quant_impact or has_r5_limit or has_reclosure or len(reps) > 1 or has_n03_step3:
         q_reasons = []
-        if j02_limitations:
-            q_reasons.append(f"J-02 documented differences ({len(j02_limitations)} factor(s))")
-        if tissue_ev_records:
-            q_reasons.append("approved tissue-evidence label map nuances")
+        if j02_impact_limitations:
+            q_reasons.append(f"J-02 observed quantitative differences ({len(j02_impact_limitations)} factor(s))")
+        if model_quant_impact:
+            q_reasons.append("approved tissue-evidence nuances or R-06 NA gene loss")
         if has_r5_limit or has_reclosure:
             q_reasons.append("R-05 partial/re-closed quantification universe")
         if len(reps) > 1:
@@ -442,9 +496,15 @@ def grade_j01(
             q_reasons.append("N-03 many-to-one sum aggregation")
         q_grade = "conditional"
         q_basis = "quantitative comparability conditioned on: " + "; ".join(q_reasons)
+    elif evidence_completeness == "partial":
+        q_grade = "uncontradicted_partial_evidence"
+        q_basis = (
+            "no observed quantitative difference in available evidence, but supporting/optional "
+            f"evidence is incomplete ({len(unavailable_components)} component(s)); kept distinct from Q='high' and 'conditional'"
+        )
     else:
         q_grade = "high"
-        q_basis = "all J-02 methodological checks passed with complete universe and uniform representation"
+        q_basis = "all J-02 methodological checks passed with complete universe, sufficient evidence, and uniform representation"
 
     # J: Joint statistical inference suitability (strictly independent of Q limitations)
     m07_struct = structure["structure"]
@@ -494,9 +554,12 @@ def grade_j01(
                 "has_n03": has_n03,
             },
             "Q": {
-                "j02_limitation_count": len(j02_limitations),
-                "tissue_evidence_limitation": bool(tissue_ev_records),
+                "evidence_completeness": evidence_completeness,
+                "unavailable_components": unavailable_components,
+                "j02_limitation_count": len(j02_impact_limitations),
+                "tissue_evidence_limitation": bool(m03_model_records),
                 "r5_reclosure_or_limitation": bool(has_r5_limit or has_reclosure),
+                "t02_conversion_applied": has_t02_conversion,
                 "mixed_representations": len(reps) > 1,
                 "n03_step3_sum": has_n03_step3,
             },
@@ -582,9 +645,9 @@ def build_j03_limitations(
     elif target_space == "SP-C":
         add("L4", "T-07", "SP-C integrates uncorrected raw integer counts without library-size normalization, gene-length adjustment, or batch correction")
 
-    # L5: Metadata / tissue-evidence projection nuances
+    # L5: Metadata / tissue-evidence projection nuances & biological model heterogeneity
     for r in records:
-        if r.check_id == "M-03.tissue_evidence":
+        if r.check_id in {"M-03.tissue_evidence", "M-03.biological_model"} and r.outcome is Outcome.LIMITATION:
             for lim in r.limitations:
                 add("L5", "M-03", lim)
     for s in studies:
@@ -595,8 +658,9 @@ def build_j03_limitations(
         if cond_missing:
             add("L5", "M-03", f"{s}: {cond_missing} sample(s) integrated with missing optional condition (E-8)")
 
-    # L6: Uncorrected batch & development validation status
+    # L6: Uncorrected batch, default exploratory purpose, & development validation status
     add("L6", "B-03/B-04", "Batch correction not applied: B-03/B-04 remain disabled until E-BATCH and Set B pass")
+    add("L6", "J-01/J-03", "Default V1 purpose: Exploratory Analysis & Pattern Discovery; technical integration does not imply biological equivalence or automatic validity of pooled differential expression, prediction, or meta-analysis without study/batch modeling")
     if target_space == "SP-C":
         add("L6", "J-03", "Validation status: E-UNIV and Set B validation pending; SP-C values are uncorrected integer counts and no joint statistical inference was run")
     else:
@@ -615,7 +679,8 @@ def build_j03_limitations(
     return {
         "rule_id": "J-03",
         "rule_version": rule_versions.rule_version("J-03"),
-        "catalogue_validation_status": "pending_od4_supervisor_review",
+        "catalogue_validation_status": "owner_approved_v1_active",
+        "legacy_od4_status": "retired_as_v1_blocker_by_owner",
         "categories_defined": sorted(J03_CATALOGUE),
         "items": unique,
     }

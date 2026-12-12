@@ -17,7 +17,7 @@ bionexus = "bionexus.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
-packages = ["bionexus", "bionexus.engine"]
+packages = ["bionexus", "bionexus.engine", "bionexus.engine.discovery"]
 
 [tool.setuptools.package-data]
 bionexus = ["rules_register.json"]

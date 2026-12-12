@@ -182,6 +182,16 @@ def _close_r4(run: StudyRun, values: np.ndarray, samples: list[str],
         if abs(total - TPM_TOTAL) <= tolerance:
             entry.update(factor=1.0, action="unchanged: sum within printed-precision tolerance",
                          retained_fraction=1.0)
+        elif upload_filtered := getattr(run.upload, "filtered_tpm_universe", False):
+            # Confirmed filtered TPM matrix (column sum < 1e6 due to gene filtering / restricted
+            # feature universe): preserve uploaded values verbatim without silent re-normalization
+            # or spurious T-02 re-closure limitations (AMEND-V1-J02-0.3).
+            _ = upload_filtered
+            entry.update(
+                factor=1.0,
+                action="unchanged: confirmed filtered TPM universe preserved without re-closure",
+                retained_fraction=total / TPM_TOTAL,
+            )
         else:
             factor = TPM_TOTAL / total
             out[:, j] = close_column(values[:, j], total, TPM_TOTAL)
@@ -280,7 +290,26 @@ def prepare_spt_study(upload: StudyUpload, annotation: PinnedAnnotation) -> Stud
             f"{upload.declared_representation} needs T-02 v0.2; the rule register records "
             f"T-02 v{rule_versions.rule_version('T-02')}",
             "the register moves T-02 to v0.2 by an Owner-visible change (Rule Cards amendment)")
-    if not (upload.representation_citation or "").strip():
+    if run.representation_class == "R_UNK":
+        run.records.append(_record(
+            "R-02.unknown_scale",
+            "R-02",
+            sid,
+            Outcome.LIMITATION,
+            {
+                "representation": "unknown",
+                "verification_layer": upload.representation_verification_layer or "unavailable",
+                "exploratory_only": True,
+            },
+            "expression scale is unknown/unavailable; preserved verbatim without scale assumption for default Exploratory Analysis & Pattern Discovery purpose",
+            limitations=(
+                f"{sid}: expression scale is unknown/unavailable; values are preserved verbatim without re-scaling for Exploratory Analysis & Pattern Discovery.",
+            ),
+        ))
+        run.limitations.append(
+            f"{sid}: expression scale is unknown/unavailable; values are preserved verbatim without scale assumption (Exploratory Analysis & Pattern Discovery only)."
+        )
+    elif not (upload.representation_citation or "").strip():
         return _exclude_study(run, "R-02", Outcome.NEED_FACT,
                               "representation is declared without documentation",
                               "cite where the representation is documented")
@@ -317,7 +346,7 @@ def prepare_spt_study(upload: StudyUpload, annotation: PinnedAnnotation) -> Stud
         return _exclude_study(run, "T-07", Outcome.BLOCKED,
                               "negative values: not a linear TPM/RPKM/FPKM matrix",
                               "if the matrix is logged, declare it as R6-A with base and offset (S5)")
-    if finite.size and np.all(finite == np.floor(finite)):
+    if finite.size and np.all(finite == np.floor(finite)) and run.representation_class != "R_UNK":
         outcome = Outcome.BLOCKED if run.representation_class == "R5" else Outcome.NEED_FACT
         return _exclude_study(run, "T-07", outcome,
                               f"every value is an integer: possible counts declared as "
@@ -386,15 +415,32 @@ def prepare_spt_study(upload: StudyUpload, annotation: PinnedAnnotation) -> Stud
         if closed is None:
             return run
         rule = "R-05"
+        closure_outcome = Outcome.PASS
+        closure_basis = "per-sample closure over the study's own uploaded universe"
+    elif run.representation_class == "R_UNK":
+        closed = values.copy()
+        for j, sample in enumerate(samples):
+            total = column_total(values[:, j])
+            run.closure.append({
+                "sample": sample,
+                "original_sum": total,
+                "factor": 1.0,
+                "action": "unchanged: expression scale unknown/unavailable; preserved verbatim without scale assumption (exploratory only)",
+            })
+        rule = "R-05"
+        closure_outcome = Outcome.LIMITATION
+        closure_basis = "expression scale unknown/unavailable; values preserved verbatim without re-closure under default exploratory purpose"
     else:
         closed = _t02(run, values, samples)
         rule = "T-02"
+        closure_outcome = Outcome.PASS
+        closure_basis = "per-sample closure over the study's own uploaded universe"
         if not (upload.universe_citation or "").strip():
             run.limitations.append(f"Q limitation: {sid} quantification universe not documented "
                                    "complete; TPM denominator uses the uploaded universe (R-05)")
-    run.records.append(_record(f"{rule}.closure", rule, sid, Outcome.PASS,
+    run.records.append(_record(f"{rule}.closure", rule, sid, closure_outcome,
                                {"closure": run.closure, "representation": upload.declared_representation},
-                               "per-sample closure over the study's own uploaded universe"))
+                               closure_basis))
 
     # Gene identity on the pinned annotation (N-01 / N-02).
     try:

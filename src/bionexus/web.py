@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import base64
 import csv
+import gzip
 import hashlib
 import json
+import math
 import re
 import tempfile
 import threading
@@ -23,20 +25,83 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from .cli import run_intake
+from .engine.discovery import (
+    DEFAULT_USER_PURPOSE_ID,
+    DEFAULT_USER_PURPOSE_LABEL,
+    DEFAULT_USER_PURPOSE_SCOPE,
+    DiscoveryError,
+    ReferenceVerificationError,
+    build_additional_info_requests,
+    detect_cross_study_triggers,
+    build_j02_claims_from_discovery,
+    discover_study_evidence,
+    ensure_default_human_reference,
+    inspect_uploaded_study,
+    list_pinned_references,
+    resolve_pinned_reference,
+)
 from .engine.export import ExportError, export_bundle, render_html, verify_bundle
+from .engine.parse import ParseError, read_matrix
 from .engine.project import (
     EXIT_NO_GROUP,
     EXIT_OK,
     ProjectError,
     UnauthorizedRealData,
+    is_reserved_dataset_identifier,
     run_project,
     verify_run,
 )
+from .engine.run_presentation import describe_run, outcome_heading, read_matrix_validation
 from .engine.synthetic import build_fixture, claims_to_json
+from .engine.xlsx_export import export_xlsx, has_legacy_relationship_content_type, verify_xlsx
+from .orientation import detect_orientation
 from .provenance import sha256_file
+from .rules import RuleRegistry
+from .web_ui import HTML_APP
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+_RULE_PURPOSES: dict[str, str] = {
+    "T-01": "Count proportions over study-own universe into CPM (R1, R2, R3; R2 never rounded).",
+    "T-02": "Rescale length-normalized RPKM/FPKM into TPM proportions on study-own universe.",
+    "T-03": "Shared group log transformation log2(x + c) applied at integration (default c = 1.0).",
+    "T-04": "Invert documented log-scale values back to linear scale with strict c = 0 positivity.",
+    "T-05": "Gene-length bridge between count-derived and length-normalized spaces (deferred M3).",
+    "T-06": "Pool raw and fractional counts in integer count space via rounding (permanently rejected).",
+    "T-07": "Refuse distortion: raw count reconstruction, rounding, zero-fill, imputation, log negatives.",
+    "B-01": "Descriptive batch diagnostics (PCA, RLE, study/condition ANOVA R2) with no cut-offs.",
+    "B-02": "Six-condition structural eligibility check before any experimental batch correction.",
+    "B-03": "ComBat-seq negative-binomial interface for SP-C counts (contract-only in V1; no R/SciPy).",
+    "B-04": "Parametric empirical Bayes ComBat in matched log space (disabled by default in V1).",
+    "B-05": "Preserve uncorrected primary matrix and verify structural invariants of any candidate.",
+    "B-06": "Arbitrary strong/weak batch-effect thresholds (permanently rejected).",
+    "N-01": "Map versionless Ensembl identifiers strictly against a pinned annotation release.",
+    "N-02": "Map gene symbols/Entrez IDs cleanly; exclude and log ambiguous one-to-many collisions.",
+    "N-03": "Handle many-to-one gene mapping via exact summation or fail closed.",
+    "R-03": "Constant-sum linear normalization check (deferred in V1 per M2 deadline).",
+    "R-04": "Log-scale base and offset verification with min-value supporting evidence.",
+}
+
+
+def _read_metadata_preview_table(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    if not path.is_file():
+        return [], []
+    name_low = path.name.lower()
+    if name_low.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8-sig", newline="") as handle:
+            text = handle.read()
+    else:
+        text = path.read_text(encoding="utf-8-sig")
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    delim = "\t" if "\t" in first_line or not name_low.endswith(".csv") else ","
+    import io
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delim)
+    cols = list(reader.fieldnames or [])
+    rows = [dict(r) for r in reader]
+    return cols, rows
 
 
 class BioNexusWebError(Exception):
@@ -235,10 +300,63 @@ def _study_from_upload(u) -> dict[str, Any]:
 class BioNexusWebService:
     """Session-scoped orchestrator connecting HTTP requests to the real BioNexus backend."""
 
-    def __init__(self, workspace_dir: Path) -> None:
+    def __init__(
+        self,
+        workspace_dir: Path,
+        *,
+        default_reference_fetcher: Any = None,
+        auto_reference_allow_network: bool = True,
+        reference_search_dirs: list[Path] | None = None,
+        include_default_reference_dirs: bool = True,
+    ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._default_reference_fetcher = default_reference_fetcher
+        self._auto_reference_allow_network = auto_reference_allow_network
+        self._reference_search_dirs = [Path(p) for p in reference_search_dirs] if reference_search_dirs else None
+        self._include_default_reference_dirs = include_default_reference_dirs
+
+    def _default_purpose_payload(self) -> dict[str, Any]:
+        return {
+            "id": DEFAULT_USER_PURPOSE_ID,
+            "label": DEFAULT_USER_PURPOSE_LABEL,
+            "scope_note": DEFAULT_USER_PURPOSE_SCOPE,
+            "user_confirmation_required": False,
+            "does_not_authorize": ["differential_expression", "prediction", "meta_analysis"],
+        }
+
+    def _annotation_from_ref(self, ref: dict[str, Any], *, origin: str) -> dict[str, Any]:
+        return {
+            "path": ref["path"],
+            "release": ref["release"],
+            "sha256": ref["sha256"],
+            "expected_sha256": ref.get("expected_sha256"),
+            "gene_id_column": ref["gene_id_column"],
+            "symbol_column": ref["symbol_column"],
+            **({"entrez_column": ref["entrez_column"]} if ref.get("entrez_column") else {}),
+            "origin": origin,
+            "reference_id": ref["reference_id"],
+            "label": ref["label"],
+            "assembly": ref.get("assembly") or ref["release"],
+            "annotation_version": ref.get("annotation_version") or ref["release"],
+            "verification_status": ref.get("verification_status") or ref.get("status") or "verified_sha256",
+            "source_mode": ref.get("source_mode"),
+            "source_url": ref.get("source_url"),
+        }
+
+    def _resolve_default_annotation(self) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            ref = ensure_default_human_reference(
+                cache_dir=self.workspace_dir / "_verified_references",
+                extra_dirs=self._reference_search_dirs,
+                include_default_dirs=self._include_default_reference_dirs,
+                allow_network=self._auto_reference_allow_network,
+                fetcher=self._default_reference_fetcher,
+            )
+            return self._annotation_from_ref(ref, origin="verified_default_reference"), None
+        except ReferenceVerificationError as exc:
+            return None, str(exc)
 
     def _session_dir(self, session_id: str) -> Path:
         sid = _validate_id(session_id, "session_id")
@@ -254,7 +372,22 @@ class BioNexusWebService:
         return json.loads(self._state_path(sdir).read_text(encoding="utf-8"))
 
     def _save_state(self, sdir: Path, state: dict[str, Any]) -> None:
-        self._state_path(sdir).write_text(json.dumps(state, indent=2), encoding="utf-8")
+        path = self._state_path(sdir)
+        if path.is_file():
+            previous = self._load_state(sdir)
+            revision = previous.get("representation_revision", 0)
+            if self._assessment_inputs(previous) != self._assessment_inputs(state):
+                state["representation_revision"] = max(state.get("representation_revision", 0), revision + 1)
+        path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def _assessment_inputs(state: dict[str, Any]) -> tuple:
+        presentation_fields = {"display_name", "inspection", "sample_matching_summary"}
+        studies = {
+            sid: {key: value for key, value in study.items() if key not in presentation_fields}
+            for sid, study in state["studies"].items()
+        }
+        return state.get("annotation"), studies
 
     def create_session(self) -> dict[str, Any]:
         sid = f"s_{uuid.uuid4().hex[:12]}"
@@ -262,9 +395,11 @@ class BioNexusWebService:
         (sdir / "inputs").mkdir(parents=True, exist_ok=True)
         (sdir / "intake").mkdir(parents=True, exist_ok=True)
         (sdir / "runs").mkdir(parents=True, exist_ok=True)
+        default_ann, default_err = self._resolve_default_annotation()
         state = {
             "session_id": sid,
-            "annotation": None,
+            "annotation": default_ann,
+            "default_reference_error": default_err,
             "studies": {},
             "intake_runs": [],
             "engine_runs": [],
@@ -276,13 +411,7 @@ class BioNexusWebService:
         with self._lock:
             sdir = self._session_dir(session_id)
             state = self._load_state(sdir)
-            return {
-                "session_id": state["session_id"],
-                "annotation": state["annotation"],
-                "studies": list(state["studies"].values()),
-                "intake_runs": state["intake_runs"],
-                "engine_runs": state["engine_runs"],
-            }
+            return self.get_session_unlocked(state)
 
     def load_demo(self, session_id: str) -> dict[str, Any]:
         with self._lock:
@@ -293,18 +422,30 @@ class BioNexusWebService:
                 demo_dir = sdir / f"demo_inputs_{uuid.uuid4().hex[:6]}"
             demo = build_v1_demo_workspace(demo_dir)
             state["annotation"] = demo["annotation"]
+            state["default_reference_error"] = None
             for st in demo["studies"]:
+                matrix = read_matrix(Path(st["matrix_path"]))
+                st["sample_matching_summary"] = self._compute_sample_matching_summary(
+                    st, {"sample_ids": matrix.sample_ids}
+                )
                 state["studies"][st["study_id"]] = st
             self._save_state(sdir, state)
             return self.get_session_unlocked(state)
 
     def get_session_unlocked(self, state: dict[str, Any]) -> dict[str, Any]:
+        studies = list(state["studies"].values())
         return {
             "session_id": state["session_id"],
             "annotation": state["annotation"],
-            "studies": list(state["studies"].values()),
+            "default_reference_error": state.get("default_reference_error"),
+            "default_purpose": self._default_purpose_payload(),
+            "studies": studies,
+            "additional_info_requests": build_additional_info_requests(studies),
             "intake_runs": state["intake_runs"],
-            "engine_runs": state["engine_runs"],
+            "input_revision": state.get("representation_revision", 0),
+            "has_previous_runs": bool(state["engine_runs"]),
+            "engine_runs": [r for r in state["engine_runs"]
+                            if r.get("representation_revision", 0) == state.get("representation_revision", 0)],
         }
 
     def upload_file(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +475,7 @@ class BioNexusWebService:
             digest = _write_immutable(dest, raw_bytes)
 
             if role == "annotation":
-                state["annotation"] = {
+                ann_obj: dict[str, Any] = {
                     "path": str(dest),
                     "release": str(payload.get("release") or "custom-annotation"),
                     "sha256": digest,
@@ -342,6 +483,10 @@ class BioNexusWebService:
                     "symbol_column": str(payload.get("symbol_column") or "gene_name"),
                     "origin": "user_upload",
                 }
+                if payload.get("entrez_column"):
+                    ann_obj["entrez_column"] = str(payload["entrez_column"])
+                state["annotation"] = ann_obj
+                state["default_reference_error"] = None
                 self._save_state(sdir, state)
                 return {
                     "role": role,
@@ -356,10 +501,13 @@ class BioNexusWebService:
                 raise BioNexusWebError("study_id must be non-empty without : / \\ |", 400, "INVALID_STUDY_ID")
             st = state["studies"].get(study_id) or {
                 "study_id": study_id,
+                "display_name": str(payload.get("display_name") or study_id).strip() or study_id,
                 "origin": "user_upload",
                 "matrix_path": None,
+                "matrix_filename": None,
                 "matrix_sha256": None,
                 "metadata_path": None,
+                "metadata_filename": None,
                 "metadata_sha256": None,
                 "decisions_path": None,
                 "decisions_sha256": None,
@@ -368,8 +516,13 @@ class BioNexusWebService:
                 "sample_column": "sample_id",
                 "tissue_column": "tissue",
                 "condition_column": "condition",
-                "representation": str(payload.get("representation") or "TPM"),
-                "representation_citation": payload.get("representation_citation") or "User upload declaration",
+                "representation": str(payload.get("representation") or "unknown"),
+                "representation_citation": payload.get("representation_citation") or (
+                    "User upload declaration" if payload.get("representation") else None
+                ),
+                "representation_verification_layer": payload.get("representation_verification_layer") or (
+                    "user_confirmed" if payload.get("representation") else "unavailable"
+                ),
                 "id_namespace": str(payload.get("id_namespace") or "ensembl_gene"),
                 "quantifier_family": payload.get("quantifier_family") or None,
                 "universe_citation": payload.get("universe_citation") or None,
@@ -379,9 +532,11 @@ class BioNexusWebService:
             }
             if role == "matrix":
                 st["matrix_path"] = str(dest)
+                st["matrix_filename"] = filename
                 st["matrix_sha256"] = digest
             elif role == "metadata":
                 st["metadata_path"] = str(dest)
+                st["metadata_filename"] = filename
                 st["metadata_sha256"] = digest
                 if payload.get("sample_column"):
                     st["sample_column"] = str(payload["sample_column"])
@@ -396,9 +551,63 @@ class BioNexusWebService:
                 st["claims_path"] = str(dest)
                 st["claims_sha256"] = digest
             for key in ("representation", "representation_citation", "id_namespace", "quantifier_family",
-                        "universe_citation", "read_assignment", "read_assignment_citation"):
+                        "universe_citation", "read_assignment", "read_assignment_citation",
+                        "biological_model_type", "cell_line_or_model", "estimand_class",
+                        "representation_verification_layer", "matrix_provenance_status",
+                        "effective_length_class"):
                 if payload.get(key) is not None and payload.get(key) != "":
                     st[key] = payload[key]
+            if "filtered_tpm_universe" in payload and isinstance(payload["filtered_tpm_universe"], bool):
+                st["filtered_tpm_universe"] = payload["filtered_tpm_universe"]
+
+            if role in {"matrix", "metadata"}:
+                try:
+                    insp = inspect_uploaded_study(
+                        matrix_path=Path(st["matrix_path"]) if st.get("matrix_path") else None,
+                        metadata_path=Path(st["metadata_path"]) if st.get("metadata_path") else None,
+                        study_id=study_id,
+                    )
+                    st["inspection"] = insp
+                    mat_i = insp.get("matrix") or {}
+                    meta_i = insp.get("metadata") or {}
+                    if not payload.get("id_namespace") and (mat_i.get("namespace") or {}).get("suggested") in {
+                        "ensembl_gene", "symbol", "entrez_gene"
+                    }:
+                        st["id_namespace"] = mat_i["namespace"]["suggested"]
+                    if role == "matrix" and not payload.get("representation"):
+                        # Never guess expression scale from numeric patterns or filenames:
+                        # mark unknown/unavailable until authoritative source verification succeeds.
+                        st["representation"] = "unknown"
+                        st["representation_verification_layer"] = (
+                            payload.get("representation_verification_layer") or "unavailable"
+                        )
+                        if not payload.get("representation_citation"):
+                            st["representation_citation"] = None
+                    if mat_i.get("matrix_provenance_status"):
+                        st["matrix_provenance_status"] = mat_i["matrix_provenance_status"]
+                    if role == "metadata":
+                        if not payload.get("sample_column") and meta_i.get("suggested_sample_column"):
+                            st["sample_column"] = meta_i["suggested_sample_column"]
+                        if not payload.get("tissue_column") and meta_i.get("suggested_tissue_column"):
+                            st["tissue_column"] = meta_i["suggested_tissue_column"]
+                        if not payload.get("condition_column") and meta_i.get("suggested_condition_column"):
+                            st["condition_column"] = meta_i["suggested_condition_column"]
+                    if not st.get("biological_model_type") and meta_i.get("biological_model_hint"):
+                        st["biological_model_type"] = meta_i["biological_model_hint"]
+                    if not st.get("cell_line_or_model") and meta_i.get("cell_line_hint"):
+                        st["cell_line_or_model"] = meta_i["cell_line_hint"]
+                    st["sample_matching_summary"] = self._compute_sample_matching_summary(st, mat_i)
+                except (OSError, ValueError):
+                    pass
+
+            if role == "matrix":
+                st.pop("representation_review", None)
+                st.pop("representation_review_claims", None)
+                st.pop("representation_resolution", None)
+                for key in ("scale_contradicted", "scale_contradiction_detail"):
+                    (st.get("policy_triggers") or {}).pop(key, None)
+                (st.get("j02_claims") or {}).pop("gene_level_value_calculation_normalization", None)
+
             # Any user upload touching this study revokes server_synthetic_demo status permanently.
             st["origin"] = "user_upload"
             state["studies"][study_id] = st
@@ -410,7 +619,427 @@ class BioNexusWebService:
                 "sha256": digest,
                 "bytes": len(raw_bytes),
                 "study": st,
+                "inspection": st.get("inspection"),
             }
+
+    def select_pinned_reference(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        ref_id = str(payload.get("reference_id") or "").strip()
+        if not ref_id:
+            raise BioNexusWebError("reference_id is required", 400, "INVALID_REFERENCE_ID")
+        extra = [*(self._reference_search_dirs or []), self.workspace_dir / "_verified_references"]
+        try:
+            ref = resolve_pinned_reference(
+                ref_id,
+                extra_dirs=extra,
+                include_default_dirs=self._include_default_reference_dirs,
+            )
+        except ReferenceVerificationError as exc:
+            raise BioNexusWebError(str(exc), 409, "REFERENCE_VERIFICATION_FAILED") from None
+        except KeyError as exc:
+            raise BioNexusWebError(str(exc), 404, "REFERENCE_NOT_FOUND") from None
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            state["annotation"] = self._annotation_from_ref(ref, origin="pinned_reference")
+            state["default_reference_error"] = None
+            self._save_state(sdir, state)
+            return {"annotation": state["annotation"]}
+
+    def discover_session_evidence(self, session_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        allow_network = bool(payload.get("allow_network", True))
+        fetch_read_spec = bool(payload.get("fetch_read_spec", True))
+        selected_ids = payload.get("study_ids")
+        extra_local = [Path(p) for p in (payload.get("local_search_dirs") or [])]
+        repo_raw = Path(__file__).resolve().parents[2] / "data" / "real_validation" / "raw"
+        local_dirs = [*extra_local, *([repo_raw] if repo_raw.is_dir() else [])]
+
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            cache_dir = sdir / "discovery_cache"
+            targets = list(state["studies"].values())
+            if selected_ids:
+                want = set(selected_ids)
+                targets = [s for s in targets if s["study_id"] in want]
+            if not targets:
+                raise BioNexusWebError("no studies uploaded to discover", 400, "NO_STUDIES")
+
+            details: dict[str, Any] = {}
+            scale_changed = False
+            for st in targets:
+                sid = st["study_id"]
+                if not st.get("matrix_path"):
+                    continue
+                try:
+                    disc = discover_study_evidence(
+                        study_id=sid,
+                        matrix_path=Path(st["matrix_path"]),
+                        matrix_sha256=st.get("matrix_sha256"),
+                        metadata_path=Path(st["metadata_path"]) if st.get("metadata_path") else None,
+                        gse=payload.get("gse") or st.get("gse"),
+                        bioproject=payload.get("bioproject") or st.get("bioproject"),
+                        declared_representation=None if st.get("representation") == "unknown" else st.get("representation"),
+                        representation_verification_layer=st.get("representation_verification_layer") or "unavailable",
+                        cache_dir=cache_dir,
+                        local_search_dirs=local_dirs,
+                        allow_network=allow_network,
+                        fetch_read_spec=fetch_read_spec,
+                        user_adjudications=st.get("user_adjudications"),
+                    )
+                except DiscoveryError as exc:
+                    raise BioNexusWebError(str(exc), 403, "FORBIDDEN_ACCESSION") from None
+
+                geo = disc.get("geo_sra") or {}
+                scale = geo.get("verified_matrix_scale") or {}
+                declared = st.get("representation") or "unknown"
+                detected = scale.get("representation")
+                verified = (
+                    scale.get("verified") is True
+                    and scale.get("verification_layer") == "source_verified"
+                    and bool(st.get("matrix_sha256"))
+                    and scale.get("sha256") == st.get("matrix_sha256")
+                    and detected not in (None, "", "unknown")
+                    and not scale.get("conflicting_representations")
+                )
+                previous_review = st.get("representation_review")
+                old_policy = st.get("policy_triggers") or {}
+                previous_conflict = bool(old_policy.get("scale_contradicted"))
+                previous_conflict_detail = old_policy.get("scale_contradiction_detail")
+                st.pop("representation_review_claims", None)
+                for key in ("scale_contradicted", "scale_contradiction_detail"):
+                    (st.get("policy_triggers") or {}).pop(key, None)
+                if verified and declared not in ("unknown", detected):
+                    source_url = scale.get("source_url")
+                    matched_file = scale.get("filename") or st.get("matrix_filename") or "uploaded matrix"
+                    review = {
+                        "status": "mismatch",
+                        "declared": declared,
+                        "detected": detected,
+                        "source": source_url,
+                        "source_name": "NCBI GEO rnaseq_counts" if source_url else (scale.get("source") or "Authoritative repository"),
+                        "source_url": source_url,
+                        "matched_filename": matched_file,
+                        "evidence_statement": (
+                            f"Uploaded file SHA-256 matches authoritative source file '{matched_file}', "
+                            f"which is documented as {detected}."
+                        ),
+                        "verification_status": scale.get("verification_layer") or "source_verified",
+                        "sha256": scale["sha256"],
+                    }
+                    prior = st.get("representation_review") or {}
+                    if all(prior.get(k) == v for k, v in review.items() if k != "status") and prior.get("status") == "kept":
+                        review["status"] = "kept"
+                    st["representation_review"] = review
+                    disc["policy_triggers"]["scale_contradicted"] = True
+                    revised = build_j02_claims_from_discovery(
+                        disc["inspection"], geo, declared_representation=detected,
+                        user_adjudications=st.get("user_adjudications"),
+                    )
+                    st["representation_review_claims"] = {
+                        key: revised["j02_claims"][key]
+                        for key in ("gene_level_value_calculation_normalization", "quantification_approach")
+                        if key in revised["j02_claims"]
+                    }
+                elif not verified:
+                    st["representation_review"] = {
+                        "status": "uncertain", "declared": declared,
+                        "reason": scale.get("reason") or "No authoritative source verified the uploaded file.",
+                    }
+                    if scale.get("conflicting_representations") or previous_conflict:
+                        disc["policy_triggers"]["scale_contradicted"] = True
+                        disc["policy_triggers"]["scale_contradiction_detail"] = (
+                            scale.get("reason") if scale.get("conflicting_representations")
+                            else previous_conflict_detail or "A previous representation contradiction is unresolved."
+                        )
+                else:
+                    st.pop("representation_review", None)
+
+                merged_claims = dict(st.get("j02_claims") or {})
+                merged_claims.update(disc["j02_claims"])
+                st["j02_claims"] = merged_claims
+                st["inspection"] = disc["inspection"]
+                st["discovery_provenance"] = disc["discovery_provenance"]
+                st["policy_triggers"] = {**(st.get("policy_triggers") or {}), **disc["policy_triggers"]}
+                if disc.get("gse"):
+                    st["gse"] = disc["gse"]
+                if disc.get("bioproject"):
+                    st["bioproject"] = disc["bioproject"]
+                if disc.get("matrix_provenance_status"):
+                    st["matrix_provenance_status"] = disc["matrix_provenance_status"]
+                if disc.get("estimand_class") and not st.get("estimand_class"):
+                    st["estimand_class"] = disc["estimand_class"]
+                if disc.get("biological_model_type") and not st.get("biological_model_type"):
+                    st["biological_model_type"] = disc["biological_model_type"]
+                if disc.get("cell_line_or_model") and not st.get("cell_line_or_model"):
+                    st["cell_line_or_model"] = disc["cell_line_or_model"]
+                if (
+                    verified and declared in ("unknown", detected)
+                ):
+                    st["representation"] = detected
+                    st["representation_verification_layer"] = "source_verified"
+                    if disc.get("representation_citation"):
+                        st["representation_citation"] = disc["representation_citation"]
+                elif st.get("representation") in {None, "", "unknown"}:
+                    st["representation"] = "unknown"
+                    st["representation_verification_layer"] = "unavailable"
+                conflict = bool((st.get("policy_triggers") or {}).get("scale_contradicted"))
+                scale_changed |= (
+                    st.get("representation") != declared or conflict != previous_conflict
+                    or (conflict and st.get("representation_review") != previous_review)
+                )
+                details[sid] = disc["discovery_provenance"]
+
+            all_studies = list(state["studies"].values())
+            cross_trigs = detect_cross_study_triggers(all_studies)
+            for st in all_studies:
+                st["policy_triggers"] = cross_trigs.get(st["study_id"], st.get("policy_triggers") or {})
+
+            if scale_changed:
+                state["representation_revision"] = state.get("representation_revision", 0) + 1
+            add_info = build_additional_info_requests(all_studies)
+            self._save_state(sdir, state)
+            return {
+                "studies": all_studies,
+                "discovery_details": details,
+                "default_purpose": self._default_purpose_payload(),
+                "additional_info_requests": add_info,
+            }
+
+    def resolve_representation(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        study_id = _validate_id(str(payload.get("study_id") or ""), "study_id")
+        action = payload.get("action")
+        if action not in ("confirm", "keep"):
+            raise BioNexusWebError("Choose confirm or keep for the representation review.")
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            st = state["studies"].get(study_id) or {}
+            review = st.get("representation_review") or {}
+            if (
+                review.get("status") not in ("mismatch", "kept")
+                or review.get("declared") != st.get("representation")
+                or review.get("sha256") != st.get("matrix_sha256")
+                or any(payload.get(key) != review.get(key) for key in ("declared", "detected", "sha256"))
+                or not (st.get("representation_review_claims") or {}).get("gene_level_value_calculation_normalization")
+                or sha256_file(Path(st["matrix_path"])) != review["sha256"]
+            ):
+                raise BioNexusWebError("Representation evidence is unavailable or changed. Review the file again.", 409)
+            if action == "keep":
+                review["status"] = "kept"
+            else:
+                st["representation_resolution"] = {
+                    **review, "status": "confirmed", "original_citation": st.get("representation_citation"),
+                    "updated_claims": list(st["representation_review_claims"]),
+                }
+                st["representation"] = review["detected"]
+                st["representation_citation"] = review["source"] or "NCBI GEO rnaseq_counts verified SHA-256"
+                st["representation_verification_layer"] = "source_verified"
+                st["estimand_class"] = {"counts": "E1", "estimated_counts": "E2"}.get(review["detected"])
+                st.setdefault("j02_claims", {}).update(st.pop("representation_review_claims"))
+                st.pop("representation_review")
+                for key in ("scale_contradicted", "scale_contradiction_detail"):
+                    (st.get("policy_triggers") or {}).pop(key, None)
+                st.setdefault("discovery_provenance", {}).update(
+                    expression_scale_status=review["detected"], expression_scale_verification="source_verified",
+                    representation_resolution=st["representation_resolution"],
+                )
+                state["representation_revision"] = state.get("representation_revision", 0) + 1
+            self._save_state(sdir, state)
+            return self.get_session_unlocked(state)
+
+    def submit_additional_info(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        answers = payload.get("answers")
+        if not isinstance(answers, list):
+            raise BioNexusWebError("answers must be a list", 400, "INVALID_ANSWERS")
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            for ans in answers:
+                if not isinstance(ans, dict):
+                    continue
+                target_sid = str(ans.get("study_id") or "").strip()
+                field = str(ans.get("field") or "").strip()
+                val = ans.get("value")
+                rationale = str(ans.get("rationale") or "").strip()
+                skipped = bool(ans.get("skipped", False))
+                targets = (
+                    list(state["studies"].values())
+                    if target_sid == "ALL"
+                    else ([state["studies"][target_sid]] if target_sid in state["studies"] else [])
+                )
+                for st in targets:
+                    adj = st.setdefault("user_adjudications", {})
+                    if skipped:
+                        adj[f"{field}_skipped"] = True
+                        continue
+                    if field == "representation" and isinstance(val, str) and val.strip():
+                        if (st.get("representation_review") and (st.get("policy_triggers") or {}).get("scale_contradicted")):
+                            raise BioNexusWebError("Resolve the detected representation with the representation review first.", 409)
+                        rep_val = val.strip()
+                        st["representation"] = rep_val
+                        st["representation_verification_layer"] = "user_confirmed"
+                        st["representation_citation"] = rationale or f"User confirmed expression representation: {rep_val}"
+                        if rep_val == "counts":
+                            st["estimand_class"] = "E1"
+                        elif rep_val == "estimated_counts":
+                            st["estimand_class"] = "E2"
+                        claims = st.setdefault("j02_claims", {})
+                        claims["gene_level_value_calculation_normalization"] = {
+                            "value": rep_val,
+                            "citation": st["representation_citation"],
+                            "source_scope": "study",
+                            "source_level": "user_confirmation",
+                            "evidence_quality": "user_confirmed",
+                            "complete": True,
+                        }
+                    elif field == "filtered_tpm_universe":
+                        st["filtered_tpm_universe"] = str(val).lower() == "true"
+                        adj["filtered_tpm_reviewed"] = True
+                    elif field == "biological_model_type" and isinstance(val, str) and val.strip():
+                        st["biological_model_type"] = val.strip()
+                        if ans.get("cell_line_or_model"):
+                            st["cell_line_or_model"] = str(ans["cell_line_or_model"]).strip()
+                    elif field == "layout_length_decision" and isinstance(val, str) and val.strip():
+                        dec = val.strip()
+                        adj["layout_length_decision"] = dec
+                        adj["layout_length_rationale"] = rationale or f"User purpose adjudication: {dec}"
+                        trigs = st.setdefault("policy_triggers", {})
+                        if dec in {"accept_with_limitations", "bounded_does_not_limit_purpose"}:
+                            trigs.pop("layout_length_trigger", None)
+                            trigs.pop("layout_length_reason", None)
+                            limits_p = dec == "accept_with_limitations"
+                            claims = st.setdefault("j02_claims", {})
+                            for cname in ("library_layout", "read_length"):
+                                if cname in claims and isinstance(claims[cname], dict):
+                                    claims[cname]["impact"] = "BOUNDED"
+                                    claims[cname]["bounded_limits_purpose"] = limits_p
+                                    claims[cname]["purpose_adjudication_basis"] = adj["layout_length_rationale"]
+                                    claims[cname]["purpose_adjudication_evidence"] = ["user_additional_info_adjudication"]
+                        else:
+                            trigs["layout_length_trigger"] = "need_decision"
+
+            all_studies = list(state["studies"].values())
+            cross_trigs = detect_cross_study_triggers(all_studies)
+            for st in all_studies:
+                st["policy_triggers"] = cross_trigs.get(st["study_id"], st.get("policy_triggers") or {})
+
+            remaining = build_additional_info_requests(all_studies)
+            self._save_state(sdir, state)
+            return {"studies": all_studies, "additional_info_requests": remaining}
+
+    def _compute_sample_matching_summary(
+        self, st: dict[str, Any], mat_info: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Compute non-destructive matrix-vs-metadata sample matching counts for a Study Card."""
+        meta_path_s = st.get("metadata_path")
+        if not meta_path_s:
+            return None
+        mpath = Path(meta_path_s)
+        if not mpath.is_file():
+            return None
+        sample_col = st.get("sample_column") or "sample_id"
+        try:
+            cols, rows = _read_metadata_preview_table(mpath)
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            return {"error": f"could not read metadata: {exc}"}
+        raw_ids = [str(r.get(sample_col, "")).strip() for r in rows] if sample_col in cols else []
+        blank_count = sum(1 for v in raw_ids if not v)
+        seen: set[str] = set()
+        dups: set[str] = set()
+        for v in raw_ids:
+            if not v:
+                continue
+            if v in seen:
+                dups.add(v)
+            seen.add(v)
+        inspection = mat_info or (st.get("inspection") or {}).get("matrix") or {}
+        mat_ids = list(inspection.get("sample_ids") or [])
+        if not mat_ids and st.get("matrix_path"):
+            try:
+                mat_ids = list(read_matrix(Path(st["matrix_path"])).sample_ids)
+            except (OSError, ParseError):
+                pass
+        mat_set = set(mat_ids)
+        return {
+            "sample_column": sample_col,
+            "metadata_rows": len(rows),
+            "matrix_total": len(mat_ids),
+            "matched_count": len(mat_set & seen),
+            "missing_count": len(mat_set - seen) if mat_ids else 0,
+            "extra_metadata_count": len(seen - mat_set) if mat_ids else 0,
+            "duplicate_count": len(dups),
+            "blank_count": blank_count,
+            "invalid_count": len(dups) + blank_count + (len(seen - mat_set) if mat_ids else 0),
+        }
+
+    def create_study(self, session_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = payload or {}
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            raw_sid = str(payload.get("study_id") or "").strip()
+            if raw_sid:
+                if any(c in raw_sid for c in ":/\\|"):
+                    raise BioNexusWebError("study_id must be non-empty without : / \\ |", 400, "INVALID_STUDY_ID")
+                study_id = raw_sid
+            else:
+                idx = len(state["studies"]) + 1
+                while f"Study_{idx}" in state["studies"]:
+                    idx += 1
+                study_id = f"Study_{idx}"
+            if study_id in state["studies"]:
+                raise BioNexusWebError(f"study already exists: {study_id}", 409, "DUPLICATE_STUDY_ID")
+            display_name = str(payload.get("display_name") or study_id).strip() or study_id
+            st = {
+                "study_id": study_id,
+                "display_name": display_name,
+                "origin": "user_upload",
+                "matrix_path": None,
+                "matrix_filename": None,
+                "matrix_sha256": None,
+                "metadata_path": None,
+                "metadata_filename": None,
+                "metadata_sha256": None,
+                "decisions_path": None,
+                "decisions_sha256": None,
+                "claims_path": None,
+                "claims_sha256": None,
+                "sample_column": "sample_id",
+                "tissue_column": "tissue",
+                "condition_column": "condition",
+                "representation": str(payload.get("representation") or "unknown"),
+                "representation_citation": None,
+                "representation_verification_layer": "user_confirmed" if payload.get("representation") else "unavailable",
+                "id_namespace": str(payload.get("id_namespace") or "ensembl_gene"),
+                "quantifier_family": payload.get("quantifier_family") or None,
+                "universe_citation": None,
+                "read_assignment": "unknown",
+                "read_assignment_citation": None,
+                "j02_claims": {},
+            }
+            state["studies"][study_id] = st
+            self._save_state(sdir, state)
+            return {"study": st, "session": self.get_session_unlocked(state)}
+
+    def remove_study(self, session_id: str, study_id: str) -> dict[str, Any]:
+        sid_clean = str(study_id or "").strip()
+        if not sid_clean:
+            raise BioNexusWebError("study_id is required", 400, "INVALID_STUDY_ID")
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            if sid_clean not in state["studies"]:
+                raise BioNexusWebError(f"study not found: {sid_clean}", 404, "STUDY_NOT_FOUND")
+            # Remove card reference only; keep immutable uploaded files on disk for provenance.
+            state["studies"].pop(sid_clean)
+            all_studies = list(state["studies"].values())
+            cross_trigs = detect_cross_study_triggers(all_studies)
+            for st in all_studies:
+                st["policy_triggers"] = cross_trigs.get(st["study_id"], st.get("policy_triggers") or {})
+            state["representation_revision"] = state.get("representation_revision", 0) + 1
+            self._save_state(sdir, state)
+            return self.get_session_unlocked(state)
 
     def update_study(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         study_id = str(payload.get("study_id") or "").strip()
@@ -422,7 +1051,18 @@ class BioNexusWebService:
             if study_id not in state["studies"]:
                 raise BioNexusWebError(f"study not found: {study_id}", 404, "STUDY_NOT_FOUND")
             st = state["studies"][study_id]
+            previous_representation = st.get("representation")
+            new_sid = str(payload.get("new_study_id") or "").strip()
+            renamed = False
+            if new_sid and new_sid != study_id:
+                if any(c in new_sid for c in ":/\\|"):
+                    raise BioNexusWebError("new_study_id must not contain : / \\ |", 400, "INVALID_STUDY_ID")
+                if new_sid in state["studies"]:
+                    raise BioNexusWebError(f"study already exists: {new_sid}", 409, "DUPLICATE_STUDY_ID")
+                renamed = True
             for key in (
+                "display_name",
+                "gse",
                 "representation",
                 "representation_citation",
                 "id_namespace",
@@ -436,8 +1076,54 @@ class BioNexusWebService:
             ):
                 if key in payload:
                     val = payload[key]
-                    st[key] = val if (val not in {"", None} or key in {"quantifier_family", "universe_citation", "read_assignment_citation"}) else st[key]
-            state["studies"][study_id] = st
+                    st[key] = val if (val not in {"", None} or key in {"quantifier_family", "universe_citation", "read_assignment_citation", "gse"}) else st.get(key)
+            if (payload.get("representation") and payload["representation"] != previous_representation
+                    and payload["representation"] != "unknown"):
+                st["representation_verification_layer"] = "user_confirmed"
+                if not payload.get("representation_citation") and not st.get("representation_citation"):
+                    st["representation_citation"] = f"User upload declaration ({payload['representation']})"
+            elif payload.get("representation") == "unknown" and previous_representation != "unknown":
+                st["representation_verification_layer"] = "unavailable"
+                if not payload.get("representation_citation"):
+                    st["representation_citation"] = None
+            if "sample_column" in payload or "metadata_path" in st:
+                sm = self._compute_sample_matching_summary(st)
+                if sm is not None:
+                    st["sample_matching_summary"] = sm
+            if renamed:
+                ordered: dict[str, Any] = {}
+                st["study_id"] = new_sid
+                if not payload.get("display_name") and st.get("display_name") == study_id:
+                    st["display_name"] = new_sid
+                for k, v in state["studies"].items():
+                    ordered[new_sid if k == study_id else k] = st if k == study_id else v
+                state["studies"] = ordered
+                all_studies = list(state["studies"].values())
+                cross_trigs = detect_cross_study_triggers(all_studies)
+                for s_item in all_studies:
+                    s_item["policy_triggers"] = cross_trigs.get(s_item["study_id"], s_item.get("policy_triggers") or {})
+                state["representation_revision"] = state.get("representation_revision", 0) + 1
+            else:
+                state["studies"][study_id] = st
+            remove_role = payload.get("remove_role")
+            if remove_role:
+                if remove_role not in ("matrix", "metadata"):
+                    raise BioNexusWebError("Choose an expression matrix or metadata file to detach.")
+                for suffix in ("path", "sha256", "filename"):
+                    st[f"{remove_role}_{suffix}"] = None
+                st.pop("inspection", None)
+                st.pop("sample_matching_summary", None)
+                st["origin"] = "user_upload"
+                if remove_role == "matrix":
+                    for key in ("representation_review", "representation_review_claims", "representation_resolution",
+                                "discovery_provenance", "matrix_provenance_status", "estimand_class"):
+                        st.pop(key, None)
+                    st["representation"] = "unknown"
+                    st["representation_verification_layer"] = "unavailable"
+                    st["representation_citation"] = None
+                    for key in ("scale_contradicted", "scale_contradiction_detail"):
+                        (st.get("policy_triggers") or {}).pop(key, None)
+                    (st.get("j02_claims") or {}).pop("gene_level_value_calculation_normalization", None)
             self._save_state(sdir, state)
             return st
 
@@ -512,13 +1198,33 @@ class BioNexusWebService:
         with self._lock:
             sdir = self._session_dir(session_id)
             state = self._load_state(sdir)
+            revision = state.get("representation_revision", 0)
+            if "input_revision" in payload and payload["input_revision"] != revision:
+                raise BioNexusWebError("Inputs changed. Refresh the session and reassess compatibility.", 409, "STALE_INPUTS")
+            plan_id = payload.get("assessment_run_id")
+            if plan_id:
+                plan = next((run for run in state["engine_runs"] if run["run_id"] == plan_id), {})
+                if (
+                    plan.get("representation_revision", 0) != revision
+                    or plan.get("space") != space
+                    or (space != "SP-C" and float(plan.get("offset_c", 1.0)) != float(offset_c))
+                    or not (plan.get("summary") or {}).get("planned_groups")
+                ):
+                    raise BioNexusWebError("This preparation plan is no longer current. Reassess compatibility.", 409, "STALE_PLAN")
             ann = state.get("annotation")
             if not ann:
-                raise BioNexusWebError(
-                    "annotation file must be uploaded or demo loaded before running engine",
-                    400,
-                    "MISSING_ANNOTATION",
-                )
+                default_ann, default_err = self._resolve_default_annotation()
+                if default_ann:
+                    ann = default_ann
+                    state["annotation"] = default_ann
+                    state["default_reference_error"] = None
+                    self._save_state(sdir, state)
+                else:
+                    raise BioNexusWebError(
+                        default_err or state.get("default_reference_error") or "verified annotation required",
+                        409,
+                        "REFERENCE_VERIFICATION_FAILED",
+                    )
             all_studies = list(state["studies"].values())
             if selected_ids:
                 want = set(selected_ids)
@@ -532,24 +1238,37 @@ class BioNexusWebService:
                 ann.get("origin") == "server_synthetic_demo"
                 and all(st.get("origin") == "server_synthetic_demo" for st in studies)
             )
+            has_reserved_dataset = any(
+                is_reserved_dataset_identifier(
+                    st.get("study_id"),
+                    st.get("matrix_path"),
+                    st.get("metadata_path"),
+                    st.get("source_filename"),
+                )
+                for st in studies
+            ) or is_reserved_dataset_identifier(ann.get("path"), ann.get("release"))
+
             if not all_server_demo:
                 if requested_dc == "synthetic":
                     raise BioNexusWebError(
-                        "user-uploaded datasets cannot be classified as 'synthetic'; uploaded datasets "
-                        "are enforced server-side as 'real' (assess mode is permitted without authorization; "
-                        "integrate mode requires explicit Owner authorization)",
+                        "user-uploaded datasets cannot be classified as 'synthetic'",
                         403,
                         "DATA_CLASS_MISCLASSIFICATION",
                     )
-                if requested_dc not in (None, "real"):
+                if requested_dc not in (None, "user", "real"):
                     raise BioNexusWebError(
                         f"invalid data_class: {requested_dc!r}",
                         400,
                         "INVALID_DATA_CLASS",
                     )
-                data_class = "real"
+                # Ordinary user-uploaded datasets run as 'user' without over-blocking integration;
+                # reserved project datasets (A1-A6, U1-U3, data/raw) and explicit 'real' stay Owner-gated.
+                if has_reserved_dataset or requested_dc == "real":
+                    data_class = "real"
+                else:
+                    data_class = "user"
             else:
-                if requested_dc not in (None, "synthetic", "real"):
+                if requested_dc not in (None, "synthetic", "user", "real"):
                     raise BioNexusWebError(
                         f"invalid data_class: {requested_dc!r}",
                         400,
@@ -564,7 +1283,7 @@ class BioNexusWebService:
                 entry: dict[str, Any] = {
                     "study_id": st["study_id"],
                     "matrix": {"path": st["matrix_path"], "sha256": st["matrix_sha256"]},
-                    "representation": st.get("representation") or "TPM",
+                    "representation": st.get("representation") or "unknown",
                     "representation_citation": st.get("representation_citation"),
                     "id_namespace": st.get("id_namespace") or "ensembl_gene",
                 }
@@ -583,14 +1302,28 @@ class BioNexusWebService:
                         meta_obj["tissue_column"] = st.get("tissue_column") or "tissue"
                         meta_obj["condition_column"] = st.get("condition_column") or "condition"
                     entry["metadata"] = meta_obj
-                for opt in ("quantifier_family", "universe_citation", "read_assignment_citation"):
+                for opt in ("quantifier_family", "universe_citation", "read_assignment_citation",
+                            "biological_model_type", "cell_line_or_model", "estimand_class",
+                            "representation_verification_layer", "matrix_provenance_status",
+                            "effective_length_class"):
                     if st.get(opt):
                         entry[opt] = st[opt]
+                if isinstance(st.get("filtered_tpm_universe"), bool) and st.get("filtered_tpm_universe"):
+                    entry["filtered_tpm_universe"] = True
+                for opt_dict in ("counting_semantics", "r5_diagnostics_override", "policy_triggers", "discovery_provenance"):
+                    if st.get(opt_dict):
+                        entry[opt_dict] = st[opt_dict]
                 if st.get("read_assignment") and st["read_assignment"] != "unknown":
                     entry["read_assignment"] = st["read_assignment"]
                 if st.get("claims_path"):
                     entry["j02_claims_file"] = {"path": st["claims_path"], "sha256": st["claims_sha256"]}
-                elif st.get("j02_claims"):
+                if st.get("claims_path") and st.get("representation_resolution"):
+                    entry["j02_claims"] = {
+                        key: st["j02_claims"][key]
+                        for key in st["representation_resolution"].get("updated_claims", [])
+                        if key in (st.get("j02_claims") or {})
+                    }
+                elif not st.get("claims_path") and st.get("j02_claims"):
                     entry["j02_claims"] = st["j02_claims"]
                 project_studies.append(entry)
 
@@ -599,6 +1332,7 @@ class BioNexusWebService:
             out_dir = sdir / "runs" / run_id
             proj_doc = {
                 "schema": "bionexus.project.v1",
+                "description": f"Default V1 Purpose: {DEFAULT_USER_PURPOSE_LABEL}",
                 "data_class": data_class,
                 "mode": mode,
                 "space": space,
@@ -608,6 +1342,7 @@ class BioNexusWebService:
                     "sha256": ann["sha256"],
                     "gene_id_column": ann.get("gene_id_column", "gene_id"),
                     "symbol_column": ann.get("symbol_column", "gene_name"),
+                    **({"entrez_column": ann["entrez_column"]} if ann.get("entrez_column") else {}),
                 },
                 "studies": project_studies,
             }
@@ -628,7 +1363,13 @@ class BioNexusWebService:
             except ProjectError as exc:
                 raise BioNexusWebError(str(exc), 400, "PROJECT_ERROR") from None
             except AssertionError as exc:
-                raise BioNexusWebError(f"V-01 internal validation failed: {exc}", 500, "V01_FAILED") from None
+                failed_validation = any(
+                    read_matrix_validation(record).get("passed") is False
+                    for record in out_dir.glob("groups/*/validation.json")
+                )
+                if failed_validation:
+                    raise BioNexusWebError(f"Matrix validation failed (V-01): {exc}", 500, "V01_FAILED") from None
+                raise BioNexusWebError(f"Integration engine failed: {exc}", 500, "ENGINE_ERROR") from None
 
             if exit_code not in (EXIT_OK, EXIT_NO_GROUP):
                 raise BioNexusWebError(f"engine exited with status {exit_code}", 500, "ENGINE_ERROR")
@@ -648,12 +1389,16 @@ class BioNexusWebService:
                 "space": space,
                 "data_class": data_class,
                 "exit_code": exit_code,
+                "representation_revision": state.get("representation_revision", 0),
+                "offset_c": float(offset_c),
                 "summary": result["summary"],
             })
             self._save_state(sdir, state)
             return {
                 "run_id": run_id,
                 "exit_code": exit_code,
+                "input_revision": state.get("representation_revision", 0),
+                "default_purpose": self._default_purpose_payload(),
                 "verification": verification,
                 "summary": result["summary"],
                 "study_runs": study_runs,
@@ -663,6 +1408,7 @@ class BioNexusWebService:
                 "exclusions": exclusions,
                 "report_md": report_md,
                 "run_manifest": manifest,
+                "additional_info_requests": build_additional_info_requests(all_studies, space=space),
             }
 
     def _run_dir(self, session_id: str, run_id: str) -> Path:
@@ -735,6 +1481,7 @@ class BioNexusWebService:
             return {
                 **info,
                 "bundle_verification": b_ver,
+                "bytes": bundle_path.stat().st_size,
                 "download_url": f"/api/sessions/{session_id}/runs/{run_id}/bundle.zip",
             }
 
@@ -788,530 +1535,389 @@ class BioNexusWebService:
                 "report_html_available": report_html_available,
             }
 
+    def get_rules_status(self) -> dict[str, Any]:
+        """Return read-only governance register status for UI inspection."""
+        reg = RuleRegistry()
+        rules_list = [
+            {
+                "id": rid,
+                "status": meta["status"].value,
+                "version": meta["version"],
+                "enabled_by_default": reg.is_enabled(rid),
+                "purpose": _RULE_PURPOSES.get(rid, "Governed V1 scientific rule."),
+            }
+            for rid, meta in sorted(reg._rules.items())
+        ]
+        return {"rules": rules_list}
 
-_HTML_PAGE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BioNexus V1 — Bulk RNA-Seq Compatibility &amp; Integration Workbench</title>
-<style>
-  :root {
-    --bg: #f3f6fa; --card: #ffffff; --ink: #122033; --muted: #556377;
-    --line: #d6e0ec; --brand: #0f4c5c; --brand2: #1b6b7d;
-    --ok-bg: #dcfce7; --ok-fg: #166534;
-    --warn-bg: #fef3c7; --warn-fg: #92400e;
-    --rev-bg: #e0f2fe; --rev-fg: #075985;
-    --bad-bg: #fee2e2; --bad-fg: #991b1b;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-         background: var(--bg); color: var(--ink); line-height: 1.45; }
-  .container { max-width: 1260px; margin: 0 auto; padding: 20px; }
-  .hero { background: linear-gradient(135deg, #0b253c, var(--brand)); color: #fff;
-          padding: 22px 26px; border-radius: 12px; margin-bottom: 18px; }
-  .hero h1 { margin: 0 0 6px 0; font-size: 1.5rem; }
-  .hero p { margin: 0; opacity: 0.92; font-size: 0.93rem; }
-  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
-  @media (max-width: 900px) { .row { grid-template-columns: 1fr; } }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
-          padding: 16px 18px; margin-bottom: 16px; }
-  .card h2 { margin: 0 0 12px 0; font-size: 1.05rem; color: var(--brand);
-             border-bottom: 1px solid var(--line); padding-bottom: 6px; }
-  label { display: block; font-size: 0.82rem; font-weight: 600; color: var(--muted); margin-top: 8px; }
-  input, select { width: 100%; padding: 7px 9px; margin-top: 3px; border: 1px solid #c7d3e3;
-                  border-radius: 6px; font-size: 0.9rem; background: #fff; }
-  .inline-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
-  .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  button, a.btn {
-    border: 0; border-radius: 7px; padding: 9px 14px; font-size: 0.88rem; font-weight: 600;
-    cursor: pointer; background: var(--brand); color: #fff; text-decoration: none; display: inline-block;
-  }
-  button.sec, a.btn.sec { background: #334e68; }
-  button.good { background: #15803d; }
-  button.outline, a.btn.outline { background: #fff; color: var(--brand); border: 1px solid var(--brand); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #edf2f7; vertical-align: top; }
-  th { font-size: 0.78rem; text-transform: uppercase; color: var(--muted); }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.83em; }
-  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
-  .b-ok { background: var(--ok-bg); color: var(--ok-fg); }
-  .b-warn { background: var(--warn-bg); color: var(--warn-fg); }
-  .b-rev { background: var(--rev-bg); color: var(--rev-fg); }
-  .b-bad { background: var(--bad-bg); color: var(--bad-fg); }
-  .status { padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 0.9rem; display: none; }
-  .status.show { display: block; }
-  .status.info { background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }
-  .status.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
-  .status.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
-  .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; background: #fafcff; }
-  .kpi .lbl { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; }
-  .kpi .num { font-size: 1.25rem; font-weight: 700; margin-top: 2px; }
-  .muted { color: var(--muted); font-size: 0.88rem; }
-  pre { background: #f1f5f9; padding: 12px; border-radius: 8px; overflow-x: auto; font-size: 0.82rem; }
-</style>
-</head>
-<body>
-<div class="container">
-  <div class="hero">
-    <h1>BioNexus V1 &mdash; Compatibility &amp; Integration Engine</h1>
-    <p>Evidence-driven scientific compatibility engine for human bulk RNA-seq gene-level matrices.
-       Inputs remain immutable (SHA-256 pinned); unsupported merges fail closed.</p>
-  </div>
+    def preview_study(self, session_id: str, study_id: str) -> dict[str, Any]:
+        """Read-only inspection of a study's uploaded matrix, metadata, orientation, and sample matching."""
+        sid_clean = study_id.strip()
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            state = self._load_state(sdir)
+            st = state["studies"].get(sid_clean)
+            if not st:
+                raise BioNexusWebError(f"study not found: {sid_clean}", 404, "STUDY_NOT_FOUND")
 
-  <div id="statusBox" class="status"></div>
+            meta_info: dict[str, Any] | None = None
+            meta_sample_ids: list[str] = []
+            sample_col = st.get("sample_column") or "sample_id"
+            if st.get("metadata_path"):
+                mpath = Path(st["metadata_path"])
+                try:
+                    cols, rows = _read_metadata_preview_table(mpath)
+                    raw_ids = [str(r.get(sample_col, "")).strip() for r in rows] if sample_col in cols else []
+                    blank_ids = sum(1 for v in raw_ids if not v)
+                    seen_ids: set[str] = set()
+                    dup_ids: set[str] = set()
+                    for v in raw_ids:
+                        if not v:
+                            continue
+                        if v in seen_ids:
+                            dup_ids.add(v)
+                        seen_ids.add(v)
+                    meta_sample_ids = sorted(seen_ids)
+                    meta_info = {
+                        "filename": mpath.name,
+                        "bytes": mpath.stat().st_size if mpath.is_file() else 0,
+                        "sha256": st.get("metadata_sha256"),
+                        "columns": cols,
+                        "row_count": len(rows),
+                        "preview_rows": rows[:25],
+                        "blank_ids": blank_ids,
+                        "duplicate_ids": sorted(dup_ids),
+                    }
+                except (OSError, UnicodeDecodeError, csv.Error) as exc:
+                    meta_info = {"filename": mpath.name, "error": f"could not read metadata: {exc}"}
 
-  <div class="row">
-    <div class="card">
-      <h2>1. Workspace &amp; Dataset Inputs</h2>
-      <p class="muted">Load the built-in reproducible synthetic demo (covers all 4 compatibility states)
-        or upload pinned annotation, matrices, metadata, and approved decisions.</p>
-      <div class="btns">
-        <button id="btnLoadDemo" onclick="loadDemo()">Load Reproducible Synthetic Demo</button>
-        <button class="outline" onclick="newSession()">New Clean Session</button>
-      </div>
-      <div class="inline-fields" style="margin-top:10px;">
-        <div>
-          <label for="upRole">File Role</label>
-          <select id="upRole" onchange="onRoleChange()">
-            <option value="matrix">Expression Matrix (.tsv/.csv/.gz)</option>
-            <option value="metadata">Sample Metadata (.tsv/.csv)</option>
-            <option value="annotation">Pinned Gene Annotation (.tsv)</option>
-            <option value="decisions">Approved Metadata Decisions (.json)</option>
-          </select>
-        </div>
-        <div>
-          <label for="upStudy">Study ID (for matrix/meta/decisions)</label>
-          <input id="upStudy" placeholder="e.g. STUDY_A">
-        </div>
-      </div>
-      <div class="inline-fields">
-        <div>
-          <label for="upRep">Declared Representation</label>
-          <select id="upRep">
-            <option value="TPM">TPM (R4)</option>
-            <option value="RPKM">RPKM (R5)</option>
-            <option value="FPKM">FPKM (R5)</option>
-            <option value="counts">counts (R1 - SP-C or SP-P)</option>
-            <option value="CPM">CPM (R3 - SP-P only)</option>
-          </select>
-        </div>
-        <div>
-          <label for="upNs">Gene ID Namespace</label>
-          <select id="upNs">
-            <option value="ensembl_gene">ensembl_gene</option>
-            <option value="symbol">symbol</option>
-            <option value="entrez_gene">entrez_gene</option>
-          </select>
-        </div>
-        <div>
-          <label for="upFile">Choose File</label>
-          <input id="upFile" type="file">
-        </div>
-      </div>
-      <div class="btns">
-        <button class="sec" onclick="uploadSelected()">Upload &amp; Pin SHA-256</button>
-      </div>
-      <p class="muted" id="annInfo" style="margin-top:10px;">Annotation: none loaded yet.</p>
-    </div>
+            mat_info: dict[str, Any] | None = None
+            matrix_sample_ids: list[str] = []
+            if st.get("matrix_path"):
+                xpath = Path(st["matrix_path"])
+                fmt = "TSV.GZ" if xpath.name.lower().endswith(".gz") else (
+                    "CSV" if xpath.name.lower().endswith(".csv") else "TSV"
+                )
+                try:
+                    pm = read_matrix(xpath)
+                    matrix_sample_ids = list(pm.sample_ids)
+                    vals = pm.values
+                    na_mask = np.isnan(vals)
+                    finite = vals[~na_mask]
+                    all_int = bool(finite.size == 0 or np.equal(finite, np.floor(finite)).all())
+                    ori = detect_orientation(
+                        pm.frame(),
+                        metadata_sample_ids=meta_sample_ids if meta_sample_ids else None,
+                        scope=sid_clean,
+                    )
+                    ori_rec = ori.records[0] if ori.records else None
+                    preview_rows = []
+                    for r_i in range(min(20, len(pm.row_labels))):
+                        row_vals = [
+                            "NA" if math.isnan(float(vals[r_i, c_i])) else str(vals[r_i, c_i])
+                            for c_i in range(min(10, len(pm.sample_ids)))
+                        ]
+                        preview_rows.append({"gene_id": pm.row_labels[r_i], "values": row_vals})
+                    mat_info = {
+                        "filename": xpath.name,
+                        "bytes": xpath.stat().st_size if xpath.is_file() else 0,
+                        "sha256": st.get("matrix_sha256"),
+                        "format": fmt,
+                        "rows": len(pm.row_labels),
+                        "cols": len(pm.sample_ids),
+                        "orientation": {
+                            "outcome": ori_rec.outcome.value if ori_rec else "unknown",
+                            "basis": ori_rec.decision_basis if ori_rec else "",
+                        },
+                        "numeric_facts": {
+                            "min": float(np.min(finite)) if finite.size else None,
+                            "max": float(np.max(finite)) if finite.size else None,
+                            "has_negatives": bool(finite.size and np.any(finite < 0.0)),
+                            "has_na": bool(np.any(na_mask)),
+                            "na_count": int(np.sum(na_mask)),
+                            "all_integers": all_int,
+                        },
+                        "preview_headers": list(pm.sample_ids[:10]),
+                        "preview_rows": preview_rows,
+                    }
+                except (ParseError, ValueError, OSError) as exc:
+                    mat_info = {
+                        "filename": xpath.name,
+                        "bytes": xpath.stat().st_size if xpath.is_file() else 0,
+                        "sha256": st.get("matrix_sha256"),
+                        "format": fmt,
+                        "parse_error": str(exc),
+                    }
 
-    <div class="card">
-      <h2>2. Engine Execution &amp; Safeguards</h2>
-      <div class="inline-fields">
-        <div>
-          <label for="runSpace">Target Integration Space</label>
-          <select id="runSpace">
-            <option value="SP-T">SP-T (TPM log2 space)</option>
-            <option value="SP-P">SP-P (CPM log2 space)</option>
-            <option value="SP-C">SP-C (Raw integer counts, uncorrected)</option>
-          </select>
-        </div>
-        <div>
-          <label for="runDataClass">Data Class (uploads forced to real)</label>
-          <select id="runDataClass" onchange="toggleOwnerAuth()">
-            <option value="synthetic">synthetic (server demo only)</option>
-            <option value="real">real (requires Owner auth to integrate)</option>
-          </select>
-        </div>
-        <div>
-          <label for="runOffset">Offset c</label>
-          <input id="runOffset" type="number" step="0.1" min="0.1" value="1.0">
-        </div>
-      </div>
-      <div id="ownerAuthWrap" style="display:none;">
-        <label for="ownerAuth">Owner Authorization (required for real-data integrate)</label>
-        <input id="ownerAuth" placeholder="Leave blank to verify fail-closed guard">
-      </div>
-      <div class="btns">
-        <button onclick="runEngine('assess')">1. Assess Compatibility (No Matrix)</button>
-        <button class="good" onclick="runEngine('integrate')">2. Run Permitted Integration</button>
-        <button class="sec" id="btnVerifyRun" onclick="verifyCurrentRun()" disabled>Verify Run Hashes</button>
-        <a class="btn outline" id="btnHtmlReport" href="#" target="_blank" style="display:none;">Open HTML Report</a>
-        <button class="outline" id="btnExportZip" onclick="exportBundle()" disabled>Export Verified ZIP Bundle</button>
-        <a class="btn good" id="btnDownloadZip" href="#" style="display:none;">Download Bundle (.zip)</a>
-      </div>
-      <div id="verifyOutput" class="muted" style="margin-top:10px;"></div>
-    </div>
-  </div>
+            if meta_info is not None and "error" not in meta_info:
+                mat_set = set(matrix_sample_ids)
+                meta_set = set(meta_sample_ids)
+                meta_info["sample_matching"] = {
+                    "matched_count": len(mat_set & meta_set),
+                    "matrix_total": len(matrix_sample_ids),
+                    "metadata_total": meta_info["row_count"],
+                    "matrix_only": sorted(mat_set - meta_set),
+                    "metadata_only": sorted(meta_set - mat_set),
+                    "duplicate_metadata_ids": meta_info["duplicate_ids"],
+                    "blank_metadata_ids": meta_info["blank_ids"],
+                }
 
-  <div class="card">
-    <h2>3. Uploaded / Session Studies</h2>
-    <div id="studiesTable"><p class="muted">No studies loaded yet. Click "Load Reproducible Synthetic Demo" or upload datasets.</p></div>
-  </div>
+            return {"study": st, "matrix": mat_info, "metadata": meta_info}
 
-  <div class="card" id="intakeCard" style="display:none;">
-    <h2>4. Study Intake Verification (M1)</h2>
-    <div id="intakeSummary"></div>
-  </div>
+    def get_run_results(self, session_id: str, run_id: str) -> dict[str, Any]:
+        """Return verified artifacts or an outcome explaining why they are unavailable."""
+        with self._lock:
+            rdir = self._run_dir(session_id, run_id)
+            try:
+                ver = verify_run(rdir)
+            except (OSError, ValueError, KeyError, TypeError):
+                ver = {"passed": False, "problems": ["Run verification records are missing or unreadable."]}
+            if not ver["passed"]:
+                state = self._load_state(self._session_dir(session_id))
+                saved = next((run for run in state["engine_runs"] if run["run_id"] == run_id), {})
+                execution = {
+                    "assess": "NOT RUN",
+                    "integrate": "BLOCKED" if saved.get("exit_code") == EXIT_NO_GROUP else "COMPLETED",
+                }.get(saved.get("mode"), "UNKNOWN")
+                return {
+                    "run_id": run_id, "verify_run": ver,
+                    "outcome": {
+                        "matrix": "Matrix unavailable", "execution": execution,
+                        "validation": "NOT RUN", "verification": "FAILED",
+                        "reason": "Run-file verification failed. Matrix and validation records are unavailable.",
+                    },
+                    "downloads": [],
+                }
+            manifest = json.loads((rdir / "run_manifest.json").read_text(encoding="utf-8"))
+            summary = manifest.get("summary") or {}
+            study_runs = json.loads((rdir / "study_runs.json").read_text(encoding="utf-8"))
+            compatibility = json.loads((rdir / "compatibility.json").read_text(encoding="utf-8"))
+            groups = json.loads((rdir / "groups.json").read_text(encoding="utf-8"))
+            questions = json.loads((rdir / "questions.json").read_text(encoding="utf-8"))
+            exclusions = _read_tsv_records(rdir / "exclusions.tsv")
 
-  <div class="card" id="resultsCard" style="display:none;">
-    <h2>5. Compatibility, Exclusions, Integration &amp; Unlock Questions</h2>
-    <div class="kpis" id="kpiRow"></div>
-    <h3>Study Admissions</h3>
-    <div id="admitTable"></div>
-    <h3>Pairwise Compatibility Matrix (J-04)</h3>
-    <div id="pairTable"></div>
-    <h3>Planned &amp; Integrated Groups (with V-01 Validation)</h3>
-    <div id="groupTable"></div>
-    <h3>Ranked Unlock Questions</h3>
-    <div id="questionTable"></div>
-    <h3>Exclusions</h3>
-    <div id="exclusionTable"></div>
-    <h3>Text Summary (report.md)</h3>
-    <pre id="reportPre"></pre>
-  </div>
+            mode = summary.get("mode", "assess")
+            space = summary.get("space", "SP-T")
+            primary_gid = summary.get("primary_group")
+            integrated_preview = None
+            sample_ledger: list[dict[str, str]] = []
+            if mode == "integrate" and primary_gid:
+                mat_path = rdir / "groups" / str(primary_gid) / "integrated_matrix.tsv"
+                if mat_path.is_file():
+                    with mat_path.open("r", encoding="utf-8", newline="") as handle:
+                        rows = list(csv.reader(handle, delimiter="\t"))
+                    if rows:
+                        integrated_preview = {
+                            "headers": rows[0],
+                            "rows": rows[1:101],
+                            "total_rows": len(rows) - 1,
+                            "total_cols": max(0, len(rows[0]) - 1),
+                        }
+                led_path = rdir / "groups" / str(primary_gid) / "sample_ledger.tsv"
+                if led_path.is_file():
+                    sample_ledger = _read_tsv_records(led_path)
 
-  <div class="card">
-    <h2>6. Reopen &amp; Verify Exported Bundle (.zip)</h2>
-    <p class="muted">Select any previously exported BioNexus <code>.zip</code> bundle to re-check
-       every SHA-256 member hash against <code>bundle_manifest.json</code> and inspect the verified run summary.</p>
-    <div class="inline-fields">
-      <div>
-        <label for="verifyZipFile">Choose Exported Bundle (.zip)</label>
-        <input id="verifyZipFile" type="file" accept=".zip">
-      </div>
-    </div>
-    <div class="btns">
-      <button class="sec" onclick="verifyUploadedBundle()">Verify Exported Bundle</button>
-    </div>
-    <div id="verifyBundleResult" style="margin-top:10px;"></div>
-  </div>
-</div>
+            outcome = describe_run(rdir, summary, ver)
+            performed = [
+                f"Checked SHA-256 input immutability across {len(manifest.get('inputs') or [])} input artifact(s).",
+                f"Evaluated compatibility across {len(compatibility)} study pair(s) in {space}.",
+            ]
+            if outcome["matrix"] == "Matrix built":
+                if space in {"SP-T", "SP-P"}:
+                    offset_key = "offset_c_P" if space == "SP-P" else "offset_c_T"
+                    c_val = (manifest.get("project") or {}).get(offset_key, 1.0)
+                    performed.append(
+                        f"Executed study-own-universe closure and shared log2(x + {c_val}) on {primary_gid}."
+                    )
+                else:
+                    performed.append(f"Integrated exact uncorrected non-negative int64 raw counts for {primary_gid}.")
+                if outcome["validation"] == "PASS":
+                    performed.append("Verified integrated matrix back against immutable inputs (V-01 PASS).")
+            not_performed = [
+                "Default V1 purpose is Exploratory Analysis & Pattern Discovery; pooled differential expression, prediction, or meta-analysis validity is NOT automatically claimed.",
+                "Batch correction (B-01..B-04 / ComBat-seq) was NOT applied (disabled by default in V1).",
+                "No silent zero-filling, NA imputation, fractional count rounding, or TPM-to-counts inversion.",
+                "Count-to-length-normalized bridge (T-05) and constant-sum inference (R-03) remain deferred for V1.",
+            ]
+            if mode == "assess":
+                not_performed.insert(0, "No integrated expression matrix was built (compatibility assessment only).")
 
-<script>
-let sessionId = null;
-let currentRunId = null;
+            downloads: list[dict[str, Any]] = []
+            artifact_specs = [
+                ("run_manifest.json", "Run manifest & SHA-256 provenance pins", rdir / "run_manifest.json"),
+                ("compatibility.json", "Pairwise compatibility decisions & rule records", rdir / "compatibility.json"),
+                ("groups.json", "Planned & integrated group metadata + J-01/J-03", rdir / "groups.json"),
+                ("report.md", "Human-readable Markdown summary report", rdir / "report.md"),
+            ]
+            if mode == "integrate" and primary_gid:
+                artifact_specs.insert(
+                    0,
+                    ("integrated_matrix.tsv", "Validated integrated gene-expression matrix (TSV)", rdir / "groups" / str(primary_gid) / "integrated_matrix.tsv"),
+                )
+                artifact_specs.insert(
+                    1,
+                    ("sample_ledger.tsv", "Integrated sample provenance & donor ledger (TSV)", rdir / "groups" / str(primary_gid) / "sample_ledger.tsv"),
+                )
+            for fname, label, fpath in artifact_specs:
+                if fpath.is_file():
+                    downloads.append({
+                        "name": fname,
+                        "label": label,
+                        "bytes": fpath.stat().st_size,
+                        "url": f"/api/sessions/{session_id}/runs/{run_id}/files/{fname}",
+                    })
 
-function esc(v) {
-  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-}
+            return {
+                "run_id": run_id,
+                "default_purpose": self._default_purpose_payload(),
+                "verify_run": ver,
+                "outcome": outcome,
+                "outcome_heading": outcome_heading(outcome),
+                "run_manifest": manifest,
+                "study_runs": study_runs,
+                "compatibility": compatibility,
+                "groups": groups,
+                "questions": questions,
+                "exclusions": exclusions,
+                "integrated_matrix_preview": integrated_preview,
+                "sample_ledger": sample_ledger[:200],
+                "transformations_summary": {"performed": performed, "not_performed": not_performed},
+                "downloads": downloads,
+            }
 
-function setStatus(msg, cls = 'info') {
-  const el = document.getElementById('statusBox');
-  el.className = 'status show ' + cls;
-  el.textContent = msg;
-}
+    def export_xlsx_api(self, session_id: str, run_id: str) -> dict[str, Any]:
+        """Generate (or verify cached) multi-sheet Excel .xlsx workbook for a verified run."""
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            rdir = self._run_dir(session_id, run_id)
+            run_ver = verify_run(rdir)
+            if not run_ver["passed"]:
+                raise BioNexusWebError(
+                    "refusing Excel export: run directory failed verification",
+                    409,
+                    "RUN_VERIFY_FAILED",
+                )
+            exports_dir = sdir / "exports"
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            xlsx_path = exports_dir / f"{run_id}_workbook.xlsx"
+            state = self._load_state(sdir)
+            xlsx_map = state.setdefault("xlsx_exports", {})
+            manifest = json.loads((rdir / "run_manifest.json").read_text(encoding="utf-8"))
+            summary = manifest.get("summary") or {}
+            primary_gid = summary.get("primary_group")
+            exp_mat: Path | None = None
+            if summary.get("mode") == "integrate" and primary_gid:
+                cand = rdir / "groups" / str(primary_gid) / "integrated_matrix.tsv"
+                if cand.is_file():
+                    exp_mat = cand
 
-function toggleOwnerAuth() {
-  const dc = document.getElementById('runDataClass').value;
-  document.getElementById('ownerAuthWrap').style.display = (dc === 'real') ? 'block' : 'none';
-}
+            actual_sha = sha256_file(xlsx_path) if xlsx_path.exists() else None
+            pinned_sha = xlsx_map.get(run_id)
+            if actual_sha and pinned_sha and actual_sha != pinned_sha:
+                raise BioNexusWebError("cached Excel workbook SHA-256 changed since export", 409, "XLSX_VERIFY_FAILED")
+            replace_legacy = bool(
+                actual_sha and pinned_sha and has_legacy_relationship_content_type(xlsx_path)
+            )
+            if actual_sha is None or replace_legacy:
+                try:
+                    if replace_legacy:
+                        with tempfile.TemporaryDirectory(dir=exports_dir) as staging:
+                            candidate = Path(staging) / xlsx_path.name
+                            info = export_xlsx(rdir, candidate)
+                            candidate.replace(xlsx_path)
+                            info["xlsx_path"] = str(xlsx_path)
+                            info["xlsx_verification"]["xlsx"] = str(xlsx_path)
+                    else:
+                        info = export_xlsx(rdir, xlsx_path)
+                except ExportError as exc:
+                    raise BioNexusWebError(str(exc), 409, "EXPORT_REFUSED") from None
+                xlsx_map[run_id] = info["xlsx_sha256"]
+                self._save_state(sdir, state)
+            else:
+                ver = verify_xlsx(xlsx_path, expected_matrix_tsv=exp_mat)
+                if not ver["passed"]:
+                    raise BioNexusWebError(
+                        "cached Excel workbook failed verification: " + "; ".join(ver["problems"]),
+                        409,
+                        "XLSX_VERIFY_FAILED",
+                    )
+                info = {
+                    "xlsx_path": str(xlsx_path),
+                    "xlsx_sha256": actual_sha,
+                    "bytes": xlsx_path.stat().st_size,
+                    "sheets": ver["sheets"],
+                    "xlsx_verification": ver,
+                    "run_manifest_sha256": sha256_file(rdir / "run_manifest.json"),
+                }
+            return {
+                **info,
+                "download_url": f"/api/sessions/{session_id}/runs/{run_id}/workbook.xlsx",
+            }
 
-function badge(state) {
-  const map = {
-    compatible: 'b-ok', admitted: 'b-ok',
-    compatible_with_warnings: 'b-warn',
-    requires_manual_review: 'b-rev',
-    incompatible: 'b-bad', excluded: 'b-bad'
-  };
-  return `<span class="badge ${map[state] || ''}">${esc(state)}</span>`;
-}
+    def read_xlsx_bytes(self, session_id: str, run_id: str) -> tuple[str, bytes]:
+        with self._lock:
+            sdir = self._session_dir(session_id)
+            rid = _validate_id(run_id, "run_id")
+            rdir = self._run_dir(session_id, rid)
+            xlsx_path = sdir / "exports" / f"{rid}_workbook.xlsx"
+            if not xlsx_path.is_file():
+                raise BioNexusWebError("Excel workbook has not been exported yet", 404, "XLSX_NOT_FOUND")
+            state = self._load_state(sdir)
+            pinned_sha = (state.get("xlsx_exports") or {}).get(rid)
+            if pinned_sha and sha256_file(xlsx_path) != pinned_sha:
+                raise BioNexusWebError("cached Excel workbook SHA-256 changed since export", 409, "XLSX_VERIFY_FAILED")
+            if has_legacy_relationship_content_type(xlsx_path):
+                raise BioNexusWebError(
+                    "This workbook uses a legacy package format. Generate the Excel workbook again.",
+                    409,
+                    "XLSX_VERIFY_FAILED",
+                )
+            manifest = json.loads((rdir / "run_manifest.json").read_text(encoding="utf-8"))
+            summary = manifest.get("summary") or {}
+            primary_gid = summary.get("primary_group")
+            exp_mat: Path | None = None
+            if summary.get("mode") == "integrate" and primary_gid:
+                cand = rdir / "groups" / str(primary_gid) / "integrated_matrix.tsv"
+                if cand.is_file():
+                    exp_mat = cand
+            ver = verify_xlsx(xlsx_path, expected_matrix_tsv=exp_mat)
+            if not ver["passed"]:
+                raise BioNexusWebError("Excel workbook failed verification", 409, "XLSX_VERIFY_FAILED")
+            return f"bionexus_{rid}.xlsx", xlsx_path.read_bytes()
 
-async function api(url, opts = {}) {
-  const resp = await fetch(url, opts);
-  const text = await resp.text();
-  let data;
-  try { data = JSON.parse(text); } catch { data = { error: text }; }
-  if (!resp.ok) throw new Error(data.error || (`HTTP ${resp.status}`));
-  return data;
-}
+    def read_run_artifact(self, session_id: str, run_id: str, artifact: str) -> tuple[str, str, bytes]:
+        allowed_root = {
+            "run_manifest.json": "application/json; charset=utf-8",
+            "compatibility.json": "application/json; charset=utf-8",
+            "groups.json": "application/json; charset=utf-8",
+            "study_runs.json": "application/json; charset=utf-8",
+            "questions.json": "application/json; charset=utf-8",
+            "exclusions.tsv": "text/tab-separated-values; charset=utf-8",
+            "report.md": "text/markdown; charset=utf-8",
+        }
+        with self._lock:
+            rdir = self._run_dir(session_id, run_id)
+            ver = verify_run(rdir)
+            if not ver["passed"]:
+                raise BioNexusWebError("refusing artifact download for unverified run", 409, "RUN_VERIFY_FAILED")
+            if artifact in allowed_root:
+                target = rdir / artifact
+                ctype = allowed_root[artifact]
+            elif artifact in {"integrated_matrix.tsv", "sample_ledger.tsv"}:
+                manifest = json.loads((rdir / "run_manifest.json").read_text(encoding="utf-8"))
+                primary_gid = (manifest.get("summary") or {}).get("primary_group")
+                if not primary_gid:
+                    raise BioNexusWebError("no primary integrated group in this run", 404, "ARTIFACT_NOT_FOUND")
+                target = rdir / "groups" / str(primary_gid) / artifact
+                ctype = "text/tab-separated-values; charset=utf-8"
+            else:
+                raise BioNexusWebError(f"unsupported run artifact: {artifact!r}", 404, "ARTIFACT_NOT_FOUND")
+            if not target.is_file():
+                raise BioNexusWebError(f"artifact not present: {artifact}", 404, "ARTIFACT_NOT_FOUND")
+            return artifact, ctype, target.read_bytes()
 
-async function newSession() {
-  try {
-    const s = await api('/api/sessions', { method: 'POST', body: '{}' });
-    sessionId = s.session_id;
-    currentRunId = null;
-    document.getElementById('resultsCard').style.display = 'none';
-    document.getElementById('intakeCard').style.display = 'none';
-    document.getElementById('btnVerifyRun').disabled = true;
-    document.getElementById('btnExportZip').disabled = true;
-    document.getElementById('btnHtmlReport').style.display = 'none';
-    document.getElementById('btnDownloadZip').style.display = 'none';
-    document.getElementById('runDataClass').value = 'synthetic';
-    toggleOwnerAuth();
-    renderSession(s);
-    setStatus('Created fresh workspace session ' + sessionId, 'info');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
 
-function onRoleChange() {
-  const isAnn = document.getElementById('upRole').value === 'annotation';
-  document.getElementById('upStudy').disabled = isAnn;
-  document.getElementById('upRep').disabled = isAnn;
-  document.getElementById('upNs').disabled = isAnn;
-}
-
-async function loadDemo() {
-  try {
-    if (!sessionId) await newSession();
-    setStatus('Generating reproducible synthetic demo datasets...', 'info');
-    const s = await api(`/api/sessions/${sessionId}/load-demo`, { method: 'POST', body: '{}' });
-    const hasUploads = (s.annotation && s.annotation.origin !== 'server_synthetic_demo')
-      || (s.studies || []).some(st => st.origin !== 'server_synthetic_demo');
-    if (!hasUploads) {
-      document.getElementById('runDataClass').value = 'synthetic';
-      toggleOwnerAuth();
-    }
-    renderSession(s);
-    setStatus('Synthetic demo loaded (' + s.studies.length + ' studies). Run Intake or Compatibility Assessment next.', 'ok');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
-
-async function uploadSelected() {
-  try {
-    if (!sessionId) await newSession();
-    const fileEl = document.getElementById('upFile');
-    if (!fileEl.files.length) return setStatus('Select a file first.', 'err');
-    const file = fileEl.files[0];
-    const role = document.getElementById('upRole').value;
-    const studyId = document.getElementById('upStudy').value.trim();
-    if (role !== 'annotation' && !studyId) {
-      return setStatus('Enter a Study ID before uploading a matrix, metadata, or decisions file.', 'err');
-    }
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    const b64 = btoa(bin);
-    const res = await api(`/api/sessions/${sessionId}/upload`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        role, filename: file.name, content_base64: b64, study_id: studyId,
-        representation: document.getElementById('upRep').value,
-        id_namespace: document.getElementById('upNs').value
-      })
-    });
-    const s = await api(`/api/sessions/${sessionId}`);
-    renderSession(s);
-    setStatus(`Uploaded ${file.name} (${role}), SHA-256: ${res.sha256.slice(0, 16)}...`, 'ok');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
-
-function renderSession(s) {
-  const ann = s.annotation;
-  const hasUploads = (ann && ann.origin !== 'server_synthetic_demo')
-    || (s.studies || []).some(st => st.origin !== 'server_synthetic_demo');
-  if (hasUploads) {
-    document.getElementById('runDataClass').value = 'real';
-    toggleOwnerAuth();
-  }
-  document.getElementById('annInfo').innerHTML = ann
-    ? `Pinned Annotation: <code>${esc(ann.release)}</code> &middot; SHA-256: <code>${esc(ann.sha256.slice(0, 20))}...</code>`
-    : 'Annotation: none loaded yet.';
-  if (!s.studies.length) {
-    document.getElementById('studiesTable').innerHTML = '<p class="muted">No studies in session.</p>';
-    return;
-  }
-  let html = '<table><thead><tr><th>Study</th><th>Representation</th><th>Namespace</th><th>Matrix SHA-256</th><th>Metadata</th><th>Actions</th></tr></thead><tbody>';
-  for (const st of s.studies) {
-    html += `<tr>
-      <td><code>${esc(st.study_id)}</code></td>
-      <td>${esc(st.representation)}</td>
-      <td><code>${esc(st.id_namespace)}</code></td>
-      <td><code>${esc((st.matrix_sha256 || '').slice(0, 16))}...</code></td>
-      <td>${st.metadata_path ? 'Pinned (' + esc((st.metadata_sha256 || '').slice(0, 10)) + '...)' : 'Missing'}</td>
-      <td><button class="outline" onclick="runIntake('${esc(st.study_id)}')">Run Intake</button></td>
-    </tr>`;
-  }
-  html += '</tbody></table>';
-  document.getElementById('studiesTable').innerHTML = html;
-}
-
-async function runIntake(studyId) {
-  try {
-    setStatus(`Running M1 intake validation on ${studyId}...`, 'info');
-    const res = await api(`/api/sessions/${sessionId}/intake`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ study_id: studyId })
-    });
-    document.getElementById('intakeCard').style.display = 'block';
-    let ih = `<p>Study <code>${esc(res.study_id)}</code>: ${badge(res.state)} (${esc(res.record_count)} assessment records)` +
-      (res.refusal_reason ? ` &mdash; <strong>${esc(res.refusal_reason)}</strong>` : '') + '</p>';
-    ih += '<table><thead><tr><th>Check ID</th><th>Rule</th><th>Outcome</th><th>Decision Basis</th><th>Limitations</th></tr></thead><tbody>';
-    for (const r of (res.records || [])) {
-      ih += `<tr><td><code>${esc(r.check_id)}</code></td><td>${esc(r.rule_id)}</td><td>${badge(r.outcome)}</td><td>${esc(r.decision_basis)}</td><td>${esc((r.limitations || []).join('; '))}</td></tr>`;
-    }
-    ih += '</tbody></table>';
-    document.getElementById('intakeSummary').innerHTML = ih;
-    setStatus(`Intake completed for ${studyId}: ${res.state}`, 'ok');
-  } catch (e) {
-    setStatus(e.message, 'err');
-  }
-}
-
-async function runEngine(mode) {
-  if (!sessionId) return setStatus('Load demo or upload studies first.', 'err');
-  try {
-    setStatus(`Executing BioNexus backend in ${mode} mode...`, 'info');
-    const res = await api(`/api/sessions/${sessionId}/run`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode,
-        space: document.getElementById('runSpace').value,
-        data_class: document.getElementById('runDataClass').value,
-        offset_c: parseFloat(document.getElementById('runOffset').value || '1.0'),
-        owner_authorization: document.getElementById('ownerAuth').value || null
-      })
-    });
-    currentRunId = res.run_id;
-    document.getElementById('btnVerifyRun').disabled = false;
-    document.getElementById('btnExportZip').disabled = false;
-    const htmlBtn = document.getElementById('btnHtmlReport');
-    htmlBtn.href = `/api/sessions/${sessionId}/runs/${currentRunId}/report.html`;
-    htmlBtn.style.display = 'inline-block';
-    document.getElementById('btnDownloadZip').style.display = 'none';
-    renderRunResults(res);
-    setStatus(`Run ${currentRunId} (${mode}) finished (exit code ${res.exit_code}). Verify PASS: ${res.verification.passed}`, 'ok');
-  } catch (e) {
-    setStatus('Refused / Error: ' + e.message, 'err');
-  }
-}
-
-function renderRunResults(res) {
-  document.getElementById('resultsCard').style.display = 'block';
-  const s = res.summary;
-  document.getElementById('kpiRow').innerHTML = [
-    ['Uploaded', s.studies_uploaded],
-    ['Admitted', s.studies_admitted.length],
-    ['Excluded', s.studies_excluded.length],
-    ['Planned Groups', s.planned_groups.length],
-    ['Integrated Groups', s.groups.length],
-    ['Questions', s.questions]
-  ].map(([k, v]) => `<div class="kpi"><div class="lbl">${esc(k)}</div><div class="num">${esc(v)}</div></div>`).join('');
-
-  let ah = '<table><thead><tr><th>Study</th><th>Status</th><th>Samples</th><th>Genes</th><th>Notes</th></tr></thead><tbody>';
-  for (const sid of Object.keys(res.study_runs).sort()) {
-    const r = res.study_runs[sid];
-    const notes = (r.records || []).filter(x => x.outcome !== 'pass' && x.outcome !== 'note').map(x => x.decision_basis).slice(0, 2).join('; ');
-    ah += `<tr><td><code>${esc(sid)}</code></td><td>${badge(r.status)}</td><td>${esc((r.retained_samples || []).length)}</td><td>${esc(r.canonical_genes)}</td><td>${esc(notes || 'Admitted')}</td></tr>`;
-  }
-  document.getElementById('admitTable').innerHTML = ah + '</tbody></table>';
-
-  let ph = '<table><thead><tr><th>Pair</th><th>Compatibility State</th><th>Gate</th><th>Evidence &amp; Reasons</th></tr></thead><tbody>';
-  for (const p of res.compatibility) {
-    const nonPass = (p.records || []).filter(r => r.outcome !== 'pass');
-    const summaryText = nonPass.map(r => `${r.check_id} [${r.outcome}]: ${r.decision_basis}`).slice(0, 3).join('; ') || 'All checks passed';
-    const detailRows = (p.records || []).filter(r => r.outcome !== 'pass' || (r.limitations || []).length)
-      .map(r => `<li><code>${esc(r.check_id)}</code> (${esc(r.outcome)}): ${esc(r.decision_basis)}${(r.limitations || []).length ? ' &mdash; <em>' + esc(r.limitations.join('; ')) + '</em>' : ''}</li>`).join('');
-    const detailsHtml = detailRows ? `<details><summary>Inspect scientific findings</summary><ul>${detailRows}</ul></details>` : '';
-    ph += `<tr><td><code>${esc(p.pair.join(' | '))}</code></td><td>${badge(p.state)}</td><td>${p.passes_integration_gate ? 'Open' : 'Closed'}</td><td>${esc(summaryText)}${detailsHtml}</td></tr>`;
-  }
-  document.getElementById('pairTable').innerHTML = ph + '</tbody></table>';
-
-  const integById = Object.fromEntries((res.groups.integrated || []).map(g => [g.group_id, g]));
-  let gh = '<table><thead><tr><th>Group</th><th>Studies</th><th>Tissues</th><th>Samples</th><th>Genes</th><th>V-01 Validation</th></tr></thead><tbody>';
-  for (const g of (res.groups.groups || [])) {
-    const ig = integById[g.group_id];
-    const v01Badge = ig
-      ? `<span class="badge ${ig.validation_passed ? 'b-ok' : 'b-bad'}">${ig.validation_passed ? 'V-01 PASS' : 'V-01 FAIL'}</span>`
-      : 'Assess only';
-    gh += `<tr><td><code>${esc(g.group_id)}</code></td><td>${esc(g.studies.join(', '))}</td><td>${esc((g.common_tissues || []).join(', '))}</td><td>${esc(ig ? ig.integrated_samples : g.samples)}</td><td>${esc(ig ? ig.shared_genes : g.shared_genes)}</td><td>${v01Badge}</td></tr>`;
-  }
-  document.getElementById('groupTable').innerHTML = (res.groups.groups || []).length ? (gh + '</tbody></table>') : '<p class="muted">No compatible integration groups formed.</p>';
-
-  let qh = '<table><thead><tr><th>#</th><th>Scope</th><th>Rule</th><th>Question</th><th>Samples Unlocked</th></tr></thead><tbody>';
-  for (const q of (res.questions || []).slice(0, 15)) {
-    qh += `<tr><td>${esc(q.rank)}</td><td><code>${esc(q.study)}</code></td><td>${esc(q.rule_id)}</td><td>${esc(q.question)}</td><td>${esc(q.samples_unlocked || 0)}</td></tr>`;
-  }
-  document.getElementById('questionTable').innerHTML = (res.questions || []).length ? (qh + '</tbody></table>') : '<p class="muted">No open unlock questions.</p>';
-
-  let eh = '<table><thead><tr><th>Level</th><th>Study</th><th>Item</th><th>Rule</th><th>Reason</th></tr></thead><tbody>';
-  for (const e of (res.exclusions || []).slice(0, 30)) {
-    eh += `<tr><td>${esc(e.level)}</td><td><code>${esc(e.study)}</code></td><td>${esc(e.item)}</td><td>${esc(e.rule_id)}</td><td>${esc(e.reason)}</td></tr>`;
-  }
-  document.getElementById('exclusionTable').innerHTML = (res.exclusions || []).length ? (eh + '</tbody></table>') : '<p class="muted">No exclusions.</p>';
-
-  document.getElementById('reportPre').textContent = res.report_md || '';
-}
-
-async function verifyCurrentRun() {
-  if (!sessionId || !currentRunId) return;
-  try {
-    const res = await api(`/api/sessions/${sessionId}/runs/${currentRunId}/verify`);
-    document.getElementById('verifyOutput').textContent =
-      `Run verification: ${res.passed ? 'PASS' : 'FAIL'} (${res.outputs_checked} output files checked).`;
-    setStatus('Run verification ' + (res.passed ? 'PASSED' : 'FAILED'), res.passed ? 'ok' : 'err');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
-
-async function exportBundle() {
-  if (!sessionId || !currentRunId) return;
-  try {
-    setStatus('Exporting and verifying ZIP bundle...', 'info');
-    const res = await api(`/api/sessions/${sessionId}/runs/${currentRunId}/export`, { method: 'POST', body: '{}' });
-    const dl = document.getElementById('btnDownloadZip');
-    dl.href = res.download_url;
-    dl.style.display = 'inline-block';
-    document.getElementById('verifyOutput').textContent =
-      `Bundle verified: ${res.bundle_verification.passed ? 'PASS' : 'FAIL'} | SHA-256: ${res.bundle_sha256}`;
-    setStatus('Verified export bundle ready to download.', 'ok');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
-
-async function verifyUploadedBundle() {
-  try {
-    const fileEl = document.getElementById('verifyZipFile');
-    if (!fileEl.files.length) return setStatus('Select a .zip export bundle first.', 'err');
-    const file = fileEl.files[0];
-    const buf = await file.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    const res = await api('/api/verify-bundle', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filename: file.name, content_base64: btoa(bin) })
-    });
-    const v = res.verification;
-    const cls = v.passed ? 'b-ok' : 'b-bad';
-    let html = `<p><span class="badge ${cls}">${v.passed ? 'BUNDLE PASS' : 'BUNDLE FAIL'}</span> ` +
-      `<code>${esc(res.filename)}</code> &middot; Checked ${esc(v.members_checked)} members &middot; ` +
-      `SHA-256: <code>${esc(res.bundle_sha256)}</code></p>`;
-    if (v.problems && v.problems.length) {
-      html += '<ul>' + v.problems.map(p => `<li>${esc(p)}</li>`).join('') + '</ul>';
-    }
-    if (res.run_summary) {
-      const s = res.run_summary;
-      html += `<p class="muted">Reopened Run Summary: Mode <strong>${esc(s.mode)}</strong> &middot; ` +
-        `Space <strong>${esc(s.space)}</strong> &middot; Admitted: ${esc((s.studies_admitted || []).join(', '))} &middot; ` +
-        `Excluded: ${esc((s.studies_excluded || []).join(', ') || 'none')} &middot; ` +
-        `Integrated groups: ${esc((s.groups || []).length)}</p>`;
-    }
-    document.getElementById('verifyBundleResult').innerHTML = html;
-    setStatus('Bundle verification ' + (v.passed ? 'PASSED' : 'FAILED'), v.passed ? 'ok' : 'err');
-  } catch (e) { setStatus(e.message, 'err'); }
-}
-
-newSession();
-</script>
-</body>
-</html>
-"""
+_HTML_PAGE = HTML_APP
 
 
 def _make_handler(service: BioNexusWebService):
@@ -1361,23 +1967,53 @@ def _make_handler(service: BioNexusWebService):
             path = urllib.parse.urlparse(self.path).path
             try:
                 if path == "/":
-                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", _HTML_PAGE.encode("utf-8"))
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", HTML_APP.encode("utf-8"))
                     return
                 if path == "/api/health":
                     self._send_json(HTTPStatus.OK, {"status": "ok", "version": "0.1.0"})
                     return
-                parts = [p for p in path.split("/") if p]
+                if path == "/api/rules-status":
+                    self._send_json(HTTPStatus.OK, service.get_rules_status())
+                    return
+                if path == "/api/references":
+                    extra = [*(service._reference_search_dirs or []), service.workspace_dir / "_verified_references"]
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "references": list_pinned_references(
+                                extra_dirs=extra,
+                                include_default_dirs=service._include_default_reference_dirs,
+                            )
+                        },
+                    )
+                    return
+                parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
                 if len(parts) == 3 and parts[:2] == ["api", "sessions"]:
                     self._send_json(HTTPStatus.OK, service.get_session(parts[2]))
+                    return
+                if len(parts) == 6 and parts[:2] == ["api", "sessions"] and parts[3] == "studies" and parts[5] == "preview":
+                    self._send_json(HTTPStatus.OK, service.preview_study(parts[2], parts[4]))
                     return
                 if len(parts) == 6 and parts[:2] == ["api", "sessions"] and parts[3] == "runs":
                     sid, rid, action = parts[2], parts[4], parts[5]
                     if action == "verify":
                         self._send_json(HTTPStatus.OK, service.verify_run_api(sid, rid))
                         return
+                    if action == "results":
+                        self._send_json(HTTPStatus.OK, service.get_run_results(sid, rid))
+                        return
                     if action == "report.html":
                         html_text = service.render_html_api(sid, rid)
                         self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_text.encode("utf-8"))
+                        return
+                    if action == "workbook.xlsx":
+                        fname, xbytes = service.read_xlsx_bytes(sid, rid)
+                        self._send_bytes(
+                            HTTPStatus.OK,
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            xbytes,
+                            {"Content-Disposition": f'attachment; filename="{fname}"'},
+                        )
                         return
                     if action == "bundle.zip":
                         fname, zbytes = service.read_bundle_bytes(sid, rid)
@@ -1388,6 +2024,15 @@ def _make_handler(service: BioNexusWebService):
                             {"Content-Disposition": f'attachment; filename="{fname}"'},
                         )
                         return
+                if len(parts) == 7 and parts[:2] == ["api", "sessions"] and parts[3] == "runs" and parts[5] == "files":
+                    fname, ctype, fbytes = service.read_run_artifact(parts[2], parts[4], parts[6])
+                    self._send_bytes(
+                        HTTPStatus.OK,
+                        ctype,
+                        fbytes,
+                        {"Content-Disposition": f'attachment; filename="{fname}"'},
+                    )
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"not found: {path}", "code": "NOT_FOUND"})
             except Exception as exc:
                 self._handle_error(exc)
@@ -1403,7 +2048,7 @@ def _make_handler(service: BioNexusWebService):
                     payload = self._read_json()
                     self._send_json(HTTPStatus.OK, service.verify_uploaded_bundle(payload))
                     return
-                parts = [p for p in path.split("/") if p]
+                parts = [urllib.parse.unquote(p) for p in path.split("/") if p]
                 if len(parts) == 4 and parts[:2] == ["api", "sessions"]:
                     sid, action = parts[2], parts[3]
                     payload = self._read_json()
@@ -1412,6 +2057,18 @@ def _make_handler(service: BioNexusWebService):
                         return
                     if action == "upload":
                         self._send_json(HTTPStatus.CREATED, service.upload_file(sid, payload))
+                        return
+                    if action == "select-reference":
+                        self._send_json(HTTPStatus.OK, service.select_pinned_reference(sid, payload))
+                        return
+                    if action == "discover":
+                        self._send_json(HTTPStatus.OK, service.discover_session_evidence(sid, payload))
+                        return
+                    if action == "representation-review":
+                        self._send_json(HTTPStatus.OK, service.resolve_representation(sid, payload))
+                        return
+                    if action == "additional-info":
+                        self._send_json(HTTPStatus.OK, service.submit_additional_info(sid, payload))
                         return
                     if action == "studies":
                         self._send_json(HTTPStatus.OK, service.update_study(sid, payload))
@@ -1423,13 +2080,34 @@ def _make_handler(service: BioNexusWebService):
                         self._send_json(HTTPStatus.OK, service.run_engine(sid, payload))
                         return
                 if (
+                    len(parts) == 5
+                    and parts[:2] == ["api", "sessions"]
+                    and parts[3] == "studies"
+                    and parts[4] == "create"
+                ):
+                    payload = self._read_json()
+                    self._send_json(HTTPStatus.CREATED, service.create_study(parts[2], payload))
+                    return
+                if (
+                    len(parts) == 6
+                    and parts[:2] == ["api", "sessions"]
+                    and parts[3] == "studies"
+                    and parts[5] == "remove"
+                ):
+                    _ = self._read_json()
+                    self._send_json(HTTPStatus.OK, service.remove_study(parts[2], parts[4]))
+                    return
+                if (
                     len(parts) == 6
                     and parts[:2] == ["api", "sessions"]
                     and parts[3] == "runs"
-                    and parts[5] == "export"
+                    and parts[5] in {"export", "export-xlsx"}
                 ):
                     _ = self._read_json()
-                    self._send_json(HTTPStatus.OK, service.export_bundle_api(parts[2], parts[4]))
+                    if parts[5] == "export-xlsx":
+                        self._send_json(HTTPStatus.OK, service.export_xlsx_api(parts[2], parts[4]))
+                    else:
+                        self._send_json(HTTPStatus.OK, service.export_bundle_api(parts[2], parts[4]))
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"not found: {path}", "code": "NOT_FOUND"})
             except Exception as exc:
@@ -1442,10 +2120,21 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 0,
     workspace_dir: Path | None = None,
+    *,
+    default_reference_fetcher: Any = None,
+    auto_reference_allow_network: bool = True,
+    reference_search_dirs: list[Path] | None = None,
+    include_default_reference_dirs: bool = True,
 ) -> ThreadingHTTPServer:
     """Create a bound ``ThreadingHTTPServer`` serving the BioNexus V1 UI and API."""
     root = Path(workspace_dir) if workspace_dir is not None else Path(tempfile.mkdtemp(prefix="bionexus_ui_"))
-    service = BioNexusWebService(root)
+    service = BioNexusWebService(
+        root,
+        default_reference_fetcher=default_reference_fetcher,
+        auto_reference_allow_network=auto_reference_allow_network,
+        reference_search_dirs=reference_search_dirs,
+        include_default_reference_dirs=include_default_reference_dirs,
+    )
     return ThreadingHTTPServer((host, port), _make_handler(service))
 
 
@@ -1459,7 +2148,7 @@ def serve(
     server = create_server(host=host, port=port, workspace_dir=workspace_dir)
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}/"
-    print(f"BioNexus V1 Web UI running at {url}")
+    print(f"BioNexus Web UI running at {url}")
     print("Press Ctrl+C to stop.")
     if open_browser:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()

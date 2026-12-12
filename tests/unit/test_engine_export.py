@@ -42,7 +42,7 @@ def verified_runs(tmp_path):
 def test_render_html_integrate_and_assess_content_and_xss_escape(verified_runs, tmp_path):
     html_integ = render_html(verified_runs["run_integ"])
     assert "<!DOCTYPE html>" in html_integ
-    assert "BioNexus V1 Compatibility" in html_integ
+    assert "BioNexus Compatibility" in html_integ
     assert "compatible" in html_integ
     assert "PASS" in html_integ
     assert "Run Manifest SHA-256" in html_integ

@@ -15,17 +15,25 @@
     "OD-3": {
       "decision_ref": "DR-12",
       "topic": "Resolution of Stage 1 accession appearing in locked Unseen set U and U1-U3 composition",
-      "status": "pending_external_owner_record",
-      "v1_disposition": "Conservatively treat the conflicting accession as locked U and exclude from all development and Set B activities.",
-      "external_dependency": true,
+      "status": "deferred_post_v1_superseded_by_owner",
+      "historical_status": "pending_external_owner_record",
+      "v1_disposition": "Conservatively treat the conflicting accession as locked U and exclude from all development and Set B activities. External Owner formal closure for Set B is deferred post-V1 by OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08 and is not a V1 delivery blocker.",
+      "external_dependency": false,
+      "superseded_for_v1_delivery": true,
+      "superseded_by": "OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08",
+      "v1_delivery_blocker": false,
       "approved_by": null
     },
     "OD-4": {
       "decision_ref": "DR-13",
       "topic": "Supervisor review of T-* and B-* rules and formal freeze of J-03 L1-L6 material-limitation catalogue",
-      "status": "pending_external_supervisor_review",
-      "v1_disposition": "All preparatory J-03 L1-L6 outputs and Phase 4/5A T-*/B-* evidence bundles are complete; J-03 retains explicit pending_od4_supervisor_review tag until external supervisor sign-off.",
-      "external_dependency": true,
+      "status": "retired_as_v1_blocker_by_owner",
+      "historical_status": "pending_external_supervisor_review",
+      "v1_disposition": "External Supervisor sign-off was not obtained (approved_by remains null and is never fabricated). Retired as a V1 delivery/freeze blocker by OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08; J-03 L1-L6 catalogue operates under 'owner_approved_v1_active' while B-01..B-04 remain disabled per OD-1.",
+      "external_dependency": false,
+      "superseded_for_v1_delivery": true,
+      "superseded_by": "OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08",
+      "v1_delivery_blocker": false,
       "preparatory_artifacts_complete": true,
       "approved_by": null
     },
@@ -55,6 +63,34 @@
       "topic": "Synthetic-only parameter and sensitivity experiments",
       "status": "synthetic_evidence_recorded_defaults_unchanged",
       "v1_disposition": "E-UNIV synthetic evidence supports study-own-universe closure; E-OFFSET A3/A6 and E-BATCH Set B components remain deferred until external authorization/post-freeze Set B.",
+      "external_dependency": false
+    },
+    "AMEND-V1-J02-0.3": {
+      "decision_ref": "AMEND-V1-J02-0.3",
+      "topic": "Reconciled J-02 v0.3 minimum scientific evidence policy, J-01 Q decoupling, T-02/M-03/R-05 clarifications, and estimand boundaries (Package 1)",
+      "status": "approved",
+      "approved_by": "Owner",
+      "approved_at_utc": "2026-12-07T22:28:00Z",
+      "v1_disposition": "Owner-approved amendment moving J-02 to v0.3: tiered Essential/Supporting/Scenario-Dependent missing-evidence handling (missing evidence never returns PASS; emits LIMITATION when non-triggered and NEED_FACT/NEED_DECISION when triggered; MATERIAL impossibility remains BLOCKED); adds J-01 Q='uncontradicted_partial_evidence' separate from evidence_completeness so documentation gaps, non-impactful T-02 conversions, and same-organ cell-line M-03 L5 nuances alone do not downgrade Q; preserves SP-C/SP-P/SP-T estimand boundaries, filtered TPM non-reclosure, and 4-diagnostic R-05 adjudication. Protected T1.7 files, F01-F31 fixtures, disabled B-01..B-04 batch correction, and Package 2 remain outside this authorization.",
+      "package_scope": "Package 1 only (core rules, governance lockfiles, and tests); Package 2 deferred pending separate authorization",
+      "external_dependency": false
+    },
+    "OWNER-V1-DEFAULT-PURPOSE-AND-MISSING-EVIDENCE": {
+      "decision_ref": "OWNER-V1-DEFAULT-PURPOSE-AND-MISSING-EVIDENCE",
+      "topic": "Default V1 ordinary-user purpose (Exploratory Analysis & Pattern Discovery) and missing-evidence non-blocking policy",
+      "status": "approved",
+      "approved_by": "Owner",
+      "approved_at_utc": "2026-12-08T01:34:00Z",
+      "v1_disposition": "Default ordinary-user V1 purpose is 'Exploratory Analysis & Pattern Discovery' requiring no user selection/confirmation and NOT expanding V1 into Differential Expression, Prediction, or Meta-analysis. Missing or unavailable evidence does not mean incompatibility: authoritative sources are searched first, expression scale is never guessed from numeric patterns/filenames/heuristics and is recorded as unknown/unavailable when unverified, safe exploratory integration paths and eligible subsets continue with transparent limitations and provenance, sequencing layout/read-length disparity is evaluated under default exploratory purpose without requiring user adjudication, and only unsupported assumptions or material contradictions block the affected operation or subset.",
+      "external_dependency": false
+    },
+    "OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08": {
+      "decision_ref": "OWNER-V1-GOVERNANCE-ALIGNMENT-2026-12-08",
+      "topic": "Retire conflicting legacy OD-3/OD-4 V1 delivery blockers and align governance to Owner-approved V1 exploratory goals",
+      "status": "approved",
+      "approved_by": "Owner",
+      "approved_at_utc": "2026-12-08T02:04:00Z",
+      "v1_disposition": "Retires legacy OD-4/DR-13 supervisor review and OD-3/DR-12 unseen-accession closure as automatic V1 delivery blockers without fabricating external approval (historical approved_by=null preserved). Activates the J-03 L1-L6 limitation catalogue for V1 ordinary-user delivery ('owner_approved_v1_active'), keeps batch correction B-01..B-04 disabled (OD-1), preserves Set U exclusions and Set B post-V1 deferral (no Set B datasets opened), and preserves T1.7 assets, F01-F31 fixtures, A1-A6/U1-U3 restrictions, and input immutability.",
       "external_dependency": false
     }
   }
